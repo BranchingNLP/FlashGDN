@@ -23,9 +23,16 @@ _ext = None
 def _load():
     global _ext
     if _ext is None:
+        import glob
+        import hashlib
         from torch.utils.cpp_extension import load
         here = os.path.dirname(os.path.abspath(__file__))
-        _ext = load(name="gdnc_ext", sources=[os.path.join(here, "gdnc_ext.cu")],
+        # torch ricompila solo se cambia gdnc_ext.cu, non gli header inclusi: il nome contiene l'hash di TUTTI
+        # i sorgenti, così ogni modifica a un .cuh produce un'estensione nuova
+        h = hashlib.sha1()
+        for f in sorted(glob.glob(os.path.join(here, "*.cu")) + glob.glob(os.path.join(here, "*.cuh"))):
+            h.update(open(f, "rb").read())
+        _ext = load(name=f"gdnc_ext_{h.hexdigest()[:10]}", sources=[os.path.join(here, "gdnc_ext.cu")],
                     extra_cuda_cflags=["-O3", "--use_fast_math"], verbose=False)
     return _ext
 

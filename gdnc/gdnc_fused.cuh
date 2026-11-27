@@ -928,6 +928,337 @@ __global__ void __launch_bounds__(FZ_NT) prep_bwd_b2(const TI* __restrict__ k, c
     if (t < FZ_C && G.valid(t)) { dbeta[G.row(t)] = db[t]; dg[G.row(t)] = dgc[t]; }
 }
 
+// ── modalità bf16: TILE DEGLI OPERANDI IN bf16 ─────────────────────────────────────────────────
+// mma.sync arrotonda comunque gli operandi a bf16: tenerli già bf16 in memoria condivisa non perde niente,
+// dimezza memoria e letture, e i frammenti di A/B si leggono 2 alla volta senza conversioni.
+// Righe da 72 bf16 (144 byte): righe consecutive su banchi diversi. Tile su V larghi 64 → 2 passate per V = 128.
+constexpr int LB = 72, TILEB = FZ_C * LB;
+using bf16_t = __nv_bfloat16;
+
+// [B,T,H,D] → tile bf16 [64][ncols] (·mul; 0 oltre T e oltre la colonna lim)
+template <class TI>
+__device__ __forceinline__ void ldb_orig(bf16_t* dst, const TI* src, int D, const Geo& g, int col0, int ncols,
+                                         float mul = 1.0f, int lim = 1 << 30) {
+    for (int idx = threadIdx.x; idx < FZ_C * ncols; idx += FZ_NT) {
+        const int c = idx / ncols, j = idx % ncols;
+        dst[c * LB + j] = __float2bfloat16((g.valid(c) && col0 + j < lim) ? ldv(src[g.row(c) * D + col0 + j]) * mul : 0.0f);
+    }
+}
+// [BH,N,64,D] (bf16) → tile bf16 [64][ncols] (0 oltre la colonna lim)
+__device__ __forceinline__ void ldb_ch(bf16_t* dst, const bf16_t* src, int D, const Geo& g, int col0, int ncols,
+                                       int lim = 1 << 30) {
+    const bf16_t* s = src + g.blk() * FZ_C * D;
+    for (int idx = threadIdx.x; idx < FZ_C * ncols; idx += FZ_NT) {
+        const int c = idx / ncols, j = idx % ncols;
+        dst[c * LB + j] = col0 + j < lim ? s[(size_t)c * D + col0 + j] : __float2bfloat16(0.0f);
+    }
+}
+// registri (tile 64×64 del warp) → [BH,N,64,D] bf16, colonne col0.. (fino a lim), ·mul
+__device__ __forceinline__ void st_frag_ch(bf16_t* dst, int D, const float (&c)[4][4], const Geo& g, int col0,
+                                           float mul = 1.0f, int lim = 1 << 30) {
+    const FragPos<64> fp;
+    bf16_t* d = dst + g.blk() * FZ_C * D;
+#pragma unroll
+    for (int n = 0; n < 4; n++)
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+            const int col = col0 + fp.col(n, e);
+            if (col < lim) d[(size_t)fp.row(e) * D + col] = __float2bfloat16(c[n][e] * mul);
+        }
+}
+// registri → [B,T,H,D] nel tipo TI (solo righe valide)
+template <class TI>
+__device__ __forceinline__ void st_frag_orig(TI* dst, int D, const float (&c)[4][4], const Geo& g, int col0,
+                                             float mul = 1.0f, int lim = 1 << 30) {
+    const FragPos<64> fp;
+#pragma unroll
+    for (int n = 0; n < 4; n++)
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+            const int r = fp.row(e), col = col0 + fp.col(n, e);
+            if (g.valid(r) && col < lim) dst[g.row(r) * D + col] = cvt<TI>(c[n][e] * mul);
+        }
+}
+__device__ __forceinline__ void zero_frag(float (&c)[4][4]) {
+#pragma unroll
+    for (int n = 0; n < 4; n++)
+#pragma unroll
+        for (int e = 0; e < 4; e++) c[n][e] = 0.0f;
+}
+
+// F1 bf16. La T si calcola in fp32 (TS); in bf16 solo gli operandi delle moltiplicazioni.
+template <class TI>
+__global__ void __launch_bounds__(FZ_NT) prep_fwd2(const TI* __restrict__ k, const TI* __restrict__ v,
+    const float* __restrict__ beta, const float* __restrict__ g, bf16_t* __restrict__ Tout, float* __restrict__ gcs,
+    bf16_t* __restrict__ u, bf16_t* __restrict__ w, bf16_t* __restrict__ kd, float* __restrict__ last,
+    int T, int H, int N, int V)
+{
+    constexpr int L = LP;
+    extern __shared__ __align__(32) float sm[];
+    float* TS = sm;
+    bf16_t *KB = reinterpret_cast<bf16_t*>(sm + TILEP), *TB = KB + TILEB, *VB = TB + TILEB;
+    float *red = reinterpret_cast<float*>(VB + TILEB), *gc = red + 256, *bt = gc + FZ_C;
+    const Geo G(T, H, N);
+    const int t = threadIdx.x;
+    const FragPos<64> fp;
+    if (t < FZ_C) bt[t] = G.valid(t) ? beta[G.row(t)] : 0.0f;
+    load_gamma(gc, g, G);
+    ldb_orig(KB, k, FZ_C, G, 0, FZ_C);
+    __syncthreads();
+    {
+        float a[4][4] = {};
+        mma_acc<false, true, 64, bf16_t, bf16_t>(KB, LB, KB, LB, FZ_C, a);           // G = k kᵀ
+#pragma unroll
+        for (int n = 0; n < 4; n++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int i = fp.row(e), j = fp.col(n, e);
+                TS[i * L + j] = i > j ? -bt[i] * a[n][e] * __expf(gc[i] - gc[j]) : 0.0f;   // A
+            }
+    }
+    __syncthreads();
+    {   // T = (I − A)⁻¹ a blocchi 16×16 (come prep_fwd)
+        const int d = t / 16, c = t % 16;
+        float tc[16];
+        if (t < 64) {
+#pragma unroll
+            for (int i = 0; i < 16; i++) {
+                float s = (i == c) ? 1.0f : 0.0f;
+#pragma unroll
+                for (int j = 0; j < i; j++) s += TS[(16 * d + i) * L + 16 * d + j] * tc[j];
+                tc[i] = s;
+            }
+        }
+        __syncthreads();
+        if (t < 64) {
+#pragma unroll
+            for (int i = 0; i < 16; i++) TS[(16 * d + i) * L + 16 * d + c] = tc[i];
+        }
+        __syncthreads();
+    }
+    {
+        float* Mt = reinterpret_cast<float*>(VB);                                    // 768 float temporanei
+        const int r = t / 16, cc = t % 16;
+        for (int bi = 1; bi < 4; bi++) {
+            for (int bj = 0; bj < bi; bj++) {
+                float s = 0.0f;
+                for (int kk = 16 * bj; kk < 16 * bi; kk++) s += TS[(16 * bi + r) * L + kk] * TS[kk * L + 16 * bj + cc];
+                Mt[bj * 256 + r * 16 + cc] = s;
+            }
+            __syncthreads();
+            for (int bj = 0; bj < bi; bj++) {
+                float s = 0.0f;
+#pragma unroll
+                for (int x = 0; x < 16; x++) s += TS[(16 * bi + r) * L + 16 * bi + x] * Mt[bj * 256 + x * 16 + cc];
+                TS[(16 * bi + r) * L + 16 * bj + cc] = s;
+            }
+            __syncthreads();
+        }
+    }
+    st_ch(Tout, FZ_C, TS, L, G, 0, FZ_C);
+    const float gl = gc[FZ_C - 1];
+    for (int idx = t; idx < TILE; idx += FZ_NT) {
+        const int i = idx / FZ_C, j = idx % FZ_C;
+        kd[G.blk() * TILE + idx] = __float2bfloat16(G.valid(i) ? ldv(k[G.row(i) * FZ_C + j]) * __expf(gl - gc[i]) : 0.0f);
+        TB[i * LB + j] = __float2bfloat16(TS[i * L + j] * bt[j]);                   // T diag(β)
+    }
+    if (t < FZ_C) gcs[G.blk() * FZ_C + t] = gc[t];
+    if (t == 0) last[G.blk()] = __expf(gl);
+    for (int c0 = 0; c0 < V; c0 += 64) {
+        ldb_orig(VB, v, V, G, c0, 64, 1.0f, V);
+        __syncthreads();
+        float uc[4][4] = {};
+        mma_acc<false, false, 64, bf16_t, bf16_t>(TB, LB, VB, LB, FZ_C, uc);         // u = T diag(β) v
+        st_frag_ch(u, V, uc, G, c0, 1.0f, V);
+        __syncthreads();
+    }
+    for (int idx = t; idx < TILE; idx += FZ_NT) {
+        const int i = idx / FZ_C, j = idx % FZ_C;
+        TB[i * LB + j] = __float2bfloat16(TS[i * L + j] * bt[j] * __expf(gc[j]));  // T diag(β e^γ)
+    }
+    __syncthreads();
+    float wc[4][4] = {};
+    mma_acc<false, false, 64, bf16_t, bf16_t>(TB, LB, KB, LB, FZ_C, wc);             // w
+    st_frag_ch(w, FZ_C, wc, G, 0);
+}
+
+// F2 bf16: o = q_dec·Sst + attn·v_new, attn salvato
+template <class TI>
+__global__ void __launch_bounds__(FZ_NT) out_fwd2(const TI* __restrict__ q, const TI* __restrict__ k,
+    const float* __restrict__ gcs, const bf16_t* __restrict__ sst, const bf16_t* __restrict__ vnew,
+    TI* __restrict__ o, bf16_t* __restrict__ attn, int T, int H, int N, int V, float scale)
+{
+    extern __shared__ __align__(32) float sm[];
+    bf16_t *QB = reinterpret_cast<bf16_t*>(sm), *AB = QB + TILEB, *SB = AB + TILEB, *VB = SB + TILEB;
+    float* gc = reinterpret_cast<float*>(VB + TILEB);
+    const Geo G(T, H, N);
+    const int t = threadIdx.x;
+    const FragPos<64> fp;
+    if (t < FZ_C) gc[t] = gcs[G.blk() * FZ_C + t];
+    ldb_orig(QB, q, FZ_C, G, 0, FZ_C, scale);
+    ldb_orig(SB, k, FZ_C, G, 0, FZ_C);
+    __syncthreads();
+    {
+        float at[4][4] = {};
+        mma_acc<false, true, 64, bf16_t, bf16_t>(QB, LB, SB, LB, FZ_C, at);          // q kᵀ
+        bf16_t* ag = attn + G.blk() * TILE;
+#pragma unroll
+        for (int n = 0; n < 4; n++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int i = fp.row(e), j = fp.col(n, e);
+                const bf16_t x = __float2bfloat16(i >= j ? at[n][e] * __expf(gc[i] - gc[j]) : 0.0f);
+                AB[i * LB + j] = x;
+                ag[i * FZ_C + j] = x;
+            }
+    }
+    __syncthreads();
+    for (int idx = t; idx < TILE; idx += FZ_NT) {                                    // q_dec = q e^γ
+        const int i = idx / FZ_C, j = idx % FZ_C;
+        QB[i * LB + j] = __float2bfloat16(G.valid(i) ? ldv(q[G.row(i) * FZ_C + j]) * scale * __expf(gc[i]) : 0.0f);
+    }
+    for (int c0 = 0; c0 < V; c0 += 64) {
+        ldb_ch(SB, sst, V, G, c0, 64, V);
+        ldb_ch(VB, vnew, V, G, c0, 64, V);
+        __syncthreads();
+        float oc[4][4] = {};
+        mma_acc<false, false, 64, bf16_t, bf16_t>(QB, LB, SB, LB, FZ_C, oc);
+        mma_acc<false, false, 64, bf16_t, bf16_t>(AB, LB, VB, LB, FZ_C, oc);
+        st_frag_orig(o, V, oc, G, c0, 1.0f, V);
+        __syncthreads();
+    }
+}
+
+// B1a bf16: dvext = attnᵀ dO,  dSst = q_decᵀ dO
+template <class TI>
+__global__ void __launch_bounds__(FZ_NT) out_bwd_a2(const TI* __restrict__ q, const float* __restrict__ gcs,
+    const bf16_t* __restrict__ attn, const TI* __restrict__ dO, bf16_t* __restrict__ dvext, bf16_t* __restrict__ dsst,
+    int T, int H, int N, int V, float scale)
+{
+    extern __shared__ __align__(32) float sm[];
+    bf16_t *AB = reinterpret_cast<bf16_t*>(sm), *QB = AB + TILEB, *DB = QB + TILEB;
+    float* gc = reinterpret_cast<float*>(DB + TILEB);
+    const Geo G(T, H, N);
+    const int t = threadIdx.x;
+    if (t < FZ_C) gc[t] = gcs[G.blk() * FZ_C + t];
+    __syncthreads();
+    ldb_ch(AB, attn, FZ_C, G, 0, FZ_C);
+    for (int idx = t; idx < TILE; idx += FZ_NT) {
+        const int i = idx / FZ_C, j = idx % FZ_C;
+        QB[i * LB + j] = __float2bfloat16(G.valid(i) ? ldv(q[G.row(i) * FZ_C + j]) * scale * __expf(gc[i]) : 0.0f);
+    }
+    for (int c0 = 0; c0 < V; c0 += 64) {
+        ldb_orig(DB, dO, V, G, c0, 64, 1.0f, V);
+        __syncthreads();
+        float r[4][4] = {};
+        mma_acc<true, false, 64, bf16_t, bf16_t>(AB, LB, DB, LB, FZ_C, r);
+        st_frag_ch(dvext, V, r, G, c0, 1.0f, V);
+        zero_frag(r);
+        mma_acc<true, false, 64, bf16_t, bf16_t>(QB, LB, DB, LB, FZ_C, r);
+        st_frag_ch(dsst, V, r, G, c0, 1.0f, V);
+        __syncthreads();
+    }
+}
+
+// B2a1 bf16: dw = −dvt Sstᵀ, dkd = v_new dSnextᵀ (nei registri), dlast
+__global__ void __launch_bounds__(FZ_NT) prep_bwd_a2(const bf16_t* __restrict__ dvt, const bf16_t* __restrict__ sst,
+    const bf16_t* __restrict__ vnew, const bf16_t* __restrict__ dsnext,
+    bf16_t* __restrict__ dw, bf16_t* __restrict__ dkd, float* __restrict__ dlast, int T, int H, int N, int V)
+{
+    extern __shared__ __align__(32) float sm[];
+    bf16_t *A1 = reinterpret_cast<bf16_t*>(sm), *S1 = A1 + TILEB, *V1 = S1 + TILEB, *D1 = V1 + TILEB;
+    float* red = reinterpret_cast<float*>(D1 + TILEB);
+    const Geo G(T, H, N);
+    float dwr[4][4] = {}, dkr[4][4] = {}, dl = 0.0f;
+    for (int c0 = 0; c0 < V; c0 += 64) {
+        ldb_ch(A1, dvt, V, G, c0, 64, V);
+        ldb_ch(S1, sst, V, G, c0, 64, V);
+        ldb_ch(V1, vnew, V, G, c0, 64, V);
+        ldb_ch(D1, dsnext, V, G, c0, 64, V);
+        __syncthreads();
+        for (int idx = threadIdx.x; idx < TILE; idx += FZ_NT) {
+            const int p = (idx / FZ_C) * LB + idx % FZ_C;
+            dl += __bfloat162float(D1[p]) * __bfloat162float(S1[p]);
+        }
+        mma_acc<false, true, 64, bf16_t, bf16_t>(A1, LB, S1, LB, FZ_C, dwr);
+        mma_acc<false, true, 64, bf16_t, bf16_t>(V1, LB, D1, LB, FZ_C, dkr);
+        __syncthreads();
+    }
+    st_frag_ch(dw, FZ_C, dwr, G, 0, -1.0f);
+    st_frag_ch(dkd, FZ_C, dkr, G, 0);
+    const float s = block_sum(dl, red);
+    if (threadIdx.x == 0) dlast[G.blk()] = s;
+}
+
+// B1b bf16 v3: tile di dO, Sst, v_new in bf16 larghi 64; dattn in fp32 (serve alle somme), il resto nei registri
+template <class TI>
+__global__ void __launch_bounds__(FZ_NT) out_bwd_b3(const TI* __restrict__ q, const TI* __restrict__ k,
+    const float* __restrict__ gcs, const bf16_t* __restrict__ attn, const TI* __restrict__ dO,
+    const bf16_t* __restrict__ sst, const bf16_t* __restrict__ vnew,
+    TI* __restrict__ dq, bf16_t* __restrict__ dkp, float* __restrict__ dgcp, int T, int H, int N, int V, float scale)
+{
+    constexpr int L = LP;
+    extern __shared__ __align__(32) float sm[];
+    float* DAT = sm;
+    bf16_t *DB = reinterpret_cast<bf16_t*>(sm + TILEP), *SB = DB + TILEB, *VB = SB + TILEB;
+    bf16_t* X = DB;                                                                   // dopo il ciclo: attn, q, k
+    float *gc = reinterpret_cast<float*>(VB + TILEB), *dgc = gc + FZ_C;
+    const Geo G(T, H, N);
+    const int t = threadIdx.x;
+    const FragPos<64> fp;
+    if (t < FZ_C) { gc[t] = gcs[G.blk() * FZ_C + t]; dgc[t] = 0.0f; }
+    float dqd[4][4] = {}, dat[4][4] = {};
+    for (int c0 = 0; c0 < V; c0 += 64) {
+        ldb_orig(DB, dO, V, G, c0, 64, 1.0f, V);
+        ldb_ch(SB, sst, V, G, c0, 64, V);
+        ldb_ch(VB, vnew, V, G, c0, 64, V);
+        __syncthreads();
+        mma_acc<false, true, 64, bf16_t, bf16_t>(DB, LB, SB, LB, FZ_C, dqd);          // dq_dec += dO Sstᵀ
+        mma_acc<false, true, 64, bf16_t, bf16_t>(DB, LB, VB, LB, FZ_C, dat);          // dattn  += dO v_newᵀ
+        __syncthreads();
+    }
+#pragma unroll
+    for (int n = 0; n < 4; n++)
+#pragma unroll
+        for (int e = 0; e < 4; e++) DAT[fp.row(e) * L + fp.col(n, e)] = dat[n][e];
+    ldb_ch(X, attn, FZ_C, G, 0, FZ_C);
+    __syncthreads();
+    rowsum_add<FZ_C>(dgc, [&](int i, int j) { return DAT[i * L + j] * __bfloat162float(X[i * LB + j]); });
+    colsum_add(dgc, [&](int i, int j) { return -DAT[i * L + j] * __bfloat162float(X[i * LB + j]); });
+    __syncthreads();
+    for (int idx = t; idx < TILE; idx += FZ_NT) {
+        const int i = idx / FZ_C, j = idx % FZ_C, p = i * L + j;
+        DAT[p] = i >= j ? DAT[p] * __expf(gc[i] - gc[j]) : 0.0f;                    // d(q kᵀ)
+    }
+    ldb_orig(X, q, FZ_C, G, 0, FZ_C, scale);
+    __syncthreads();
+    {
+        float pr[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (int n = 0; n < 4; n++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) pr[e >> 1] += dqd[n][e] * __bfloat162float(X[fp.row(e) * LB + fp.col(n, e)]);
+        frag_row_add(dgc, fp.row(0), pr[0] * __expf(gc[fp.row(0)]));
+        frag_row_add(dgc, fp.row(2), pr[1] * __expf(gc[fp.row(2)]));
+#pragma unroll
+        for (int n = 0; n < 4; n++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) dqd[n][e] *= __expf(gc[fp.row(e)]);
+    }
+    {
+        float kr[4][4] = {};
+        mma_acc<true, false, 64, float, bf16_t>(DAT, L, X, LB, FZ_C, kr);            // dk = d(qkᵀ)ᵀ q
+        st_frag_ch(dkp, FZ_C, kr, G, 0);
+    }
+    __syncthreads();
+    ldb_orig(X, k, FZ_C, G, 0, FZ_C);
+    __syncthreads();
+    mma_acc<false, false, 64, float, bf16_t>(DAT, L, X, LB, FZ_C, dqd);              // dq = dq_dec e^γ + d(qkᵀ) k
+    st_frag_orig(dq, FZ_C, dqd, G, 0, scale);
+    __syncthreads();
+    if (t < FZ_C) dgcp[G.blk() * FZ_C + t] = dgc[t];
+}
+
 // ── passaggio di stato sui tensor core (intermedi bf16, K = 64) ────────────────────────────────
 // Stesse formule di statepass_kernel (gdnc_chunk.cuh), ma le due moltiplicazioni per blocco di token sono mm bf16:
 //   forward:  X = u − w·S            S = last·S + kdᵀ·X
@@ -1043,6 +1374,11 @@ constexpr int SM_B2A = (2 * TILEP + 2 * FZ_C * L16 + 8) * 4;              // 45.
 constexpr int SM_B2V = (2 * TILE + 3 * FZ_C * L16 + 2 * FZ_C) * 4;        // 48.6 KB
 constexpr int SM_B2B = (3 * TILE + 4 * FZ_C) * 4;                         // 49.2 KB
 constexpr int SM_B1B2 = (2 * TILEP + 2 * FZ_C) * 4;                       // 35.3 KB (bf16, accumulatori nei registri)
+constexpr int SM_F1b = TILEP * 4 + 3 * TILEB * 2 + (256 + 2 * FZ_C) * 4;   // 45.5 KB  (modalità bf16)
+constexpr int SM_F2b = 4 * TILEB * 2 + FZ_C * 4;                          // 36.3 KB
+constexpr int SM_B1Ab = 3 * TILEB * 2 + FZ_C * 4;                         // 27.3 KB
+constexpr int SM_B2Ab = 4 * TILEB * 2 + 8 * 4;                            // 36.0 KB
+constexpr int SM_B1Bb = TILEP * 4 + 3 * TILEB * 2 + 2 * FZ_C * 4;         // 44.5 KB
 constexpr int SM_B2B2 = (2 * TILEP + 4 * FZ_C + 8) * 4;                   // 35.9 KB
 constexpr int SM_B2V2 = (TILEP + 2 * FZ_C * L16 + 2 * FZ_C) * 4;          // 28.2 KB
 static_assert(3 * FZ_C * L16 <= TILE, "i 3 tile stretti di out_bwd_b devono stare in X");

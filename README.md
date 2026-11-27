@@ -52,18 +52,24 @@ is derived by hand; every kernel's math was first checked against autograd in fl
 
 ## Speed
 
-One GDN layer of Grace (batch 4 × 2048 tokens, 12 heads, K = 64, V = 128), forward + backward,
-fp32 inputs, RTX 3070:
+One GDN layer of Grace (batch 4 × 2048 tokens, 12 heads, K = 64, V = 128), forward + backward, RTX 3070:
 
-| implementation | forward | forward + backward |
-|---|---:|---:|
-| **GDNC fused, TF32** | 3.0 ms | **9.6 ms** |
-| GDNC fused, fp32 | 3.3 ms | 12.2 ms |
-| GDNC chunked, PyTorch + `torch.compile` + state kernel | 4.6 ms | 13.6 ms |
-| GDNC recurrent | 2.6 ms | 45.0 ms |
-| fla `chunk_gated_delta_rule` (Triton) | 2.2 ms | 8.9 ms |
+| implementation | inputs | forward | forward + backward |
+|---|---|---:|---:|
+| **GDNC fused, `MODE="bf16"`** | bf16 | 1.4 ms | **4.8 ms** |
+| fla `chunk_gated_delta_rule` (Triton) | bf16 | 1.0 ms | 3.6 ms |
+| GDNC fused, `MODE="bf16"` | fp32 | 1.6 ms | 5.5 ms |
+| GDNC fused, `MODE="tf32"` | fp32 | 2.0 ms | 8.2 ms |
+| fla `chunk_gated_delta_rule` (Triton) | fp32 | 2.2 ms | 8.9 ms |
+| GDNC fused, `MODE="fp32"` (exact) | fp32 | 2.8 ms | 10.6 ms |
+| GDNC chunked, PyTorch + `torch.compile` + state kernel | fp32 | 4.5 ms | 13.4 ms |
+| GDNC recurrent | fp32 | 2.6 ms | 44.9 ms |
 
 Recurrent decoding: 8.7 µs per token per layer.
+
+How it got there: hand-derived chunked backward → fused kernels → blocked triangular inverse →
+bank-conflict-free shared memory (padded rows, warp-per-row reductions) → bf16 intermediates →
+bf16 tensor cores via hand-written `mma.sync` fragments → register accumulators → bf16 operand tiles.
 
 ## Install and test
 

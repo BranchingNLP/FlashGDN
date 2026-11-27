@@ -170,8 +170,12 @@ static void fused_fwd_impl(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
     auto st = at::cuda::getCurrentCUDAStream();
     const dim3 grid(N, q.size(0) * H);
     const int BH = q.size(0) * H;
-    fz_go(prep_fwd<TC, TI>, SM_F1, grid, st, CP<TI>(k), CP<TI>(v), CP<float>(beta), CP<float>(g), MP<TM>(Tm), MP<float>(gcs),
-          MP<TM>(u), MP<TM>(w), MP<TM>(kd), MP<float>(last), T, H, N, V);
+    if constexpr (TC == 2)
+        fz_go(prep_fwd2<TI>, SM_F1b, grid, st, CP<TI>(k), CP<TI>(v), CP<float>(beta), CP<float>(g), MP<TM>(Tm), MP<float>(gcs),
+              MP<TM>(u), MP<TM>(w), MP<TM>(kd), MP<float>(last), T, H, N, V);
+    else
+        fz_go(prep_fwd<TC, TI>, SM_F1, grid, st, CP<TI>(k), CP<TI>(v), CP<float>(beta), CP<float>(g), MP<TM>(Tm), MP<float>(gcs),
+              MP<TM>(u), MP<TM>(w), MP<TM>(kd), MP<float>(last), T, H, N, V);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     if constexpr (TC != 0)      // intermedi bf16: passaggio di stato sui tensor core
         statepass_tc_fwd_launch(CP<TM>(u), CP<TM>(w), CP<TM>(kd), CP<float>(last), s0p, MP<TM>(vnew), MP<TM>(sst),
@@ -180,8 +184,12 @@ static void fused_fwd_impl(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
         statepass_fwd_launch<TM>(CP<TM>(u), CP<TM>(w), CP<TM>(kd), CP<float>(last), s0p, MP<TM>(vnew), MP<TM>(sst),
                                  MP<float>(sfin), BH, N, 64, V, st);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    fz_go(out_fwd<TC, TI>, SM_F2, grid, st, CP<TI>(q), CP<TI>(k), CP<float>(gcs), CP<TM>(sst), CP<TM>(vnew), MP<TI>(o),
-          MP<TM>(attn), T, H, N, V, scale);
+    if constexpr (TC == 2)
+        fz_go(out_fwd2<TI>, SM_F2b, grid, st, CP<TI>(q), CP<TI>(k), CP<float>(gcs), CP<TM>(sst), CP<TM>(vnew), MP<TI>(o),
+              MP<TM>(attn), T, H, N, V, scale);
+    else
+        fz_go(out_fwd<TC, TI>, SM_F2, grid, st, CP<TI>(q), CP<TI>(k), CP<float>(gcs), CP<TM>(sst), CP<TM>(vnew), MP<TI>(o),
+              MP<TM>(attn), T, H, N, V, scale);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -229,11 +237,15 @@ static void fused_bwd_impl(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
     auto st = at::cuda::getCurrentCUDAStream();
     const int BH = q.size(0) * H;
     const dim3 grid(N, BH);
-    fz_go(out_bwd_a<TC, TI>, SM_B1A, grid, st, CP<TI>(q), CP<float>(gcs), CP<TM>(attn), CP<TI>(dO), MP<TM>(dvext),
-          MP<TM>(dsst), T, H, N, V, scale);
+    if constexpr (TC == 2)
+        fz_go(out_bwd_a2<TI>, SM_B1Ab, grid, st, CP<TI>(q), CP<float>(gcs), CP<TM>(attn), CP<TI>(dO), MP<TM>(dvext),
+              MP<TM>(dsst), T, H, N, V, scale);
+    else
+        fz_go(out_bwd_a<TC, TI>, SM_B1A, grid, st, CP<TI>(q), CP<float>(gcs), CP<TM>(attn), CP<TI>(dO), MP<TM>(dvext),
+              MP<TM>(dsst), T, H, N, V, scale);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     if constexpr (TC == 2)
-        fz_go(out_bwd_b2<TI>, SM_B1B2, grid, st, CP<TI>(q), CP<TI>(k), CP<float>(gcs), CP<TM>(attn), CP<TI>(dO),
+        fz_go(out_bwd_b3<TI>, SM_B1Bb, grid, st, CP<TI>(q), CP<TI>(k), CP<float>(gcs), CP<TM>(attn), CP<TI>(dO),
               CP<TM>(sst), CP<TM>(vnew), MP<TI>(dq), MP<TM>(dkp), MP<float>(dgcp), T, H, N, V, scale);
     else
         fz_go(out_bwd_b<TC, TI>, SM_B1B, grid, st, CP<TI>(q), CP<TI>(k), CP<float>(gcs), CP<TM>(attn), CP<TI>(dO),
@@ -246,8 +258,12 @@ static void fused_bwd_impl(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
         statepass_bwd_launch<TM>(CP<TM>(w), CP<TM>(kd), CP<float>(last), CP<TM>(dvext), CP<TM>(dsst), dsfp, MP<TM>(dvt),
                                  MP<TM>(dsnext), MP<float>(ds0), BH, N, 64, V, st);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    fz_go(prep_bwd_a<TC>, SM_B2A, grid, st, CP<TM>(dvt), CP<TM>(sst), CP<TM>(vnew), CP<TM>(dsnext), MP<TM>(dw),
-          MP<TM>(dkd), MP<float>(dlast), T, H, N, V);
+    if constexpr (TC == 2)
+        fz_go(prep_bwd_a2, SM_B2Ab, grid, st, CP<TM>(dvt), CP<TM>(sst), CP<TM>(vnew), CP<TM>(dsnext), MP<TM>(dw),
+              MP<TM>(dkd), MP<float>(dlast), T, H, N, V);
+    else
+        fz_go(prep_bwd_a<TC>, SM_B2A, grid, st, CP<TM>(dvt), CP<TM>(sst), CP<TM>(vnew), CP<TM>(dsnext), MP<TM>(dw),
+              MP<TM>(dkd), MP<float>(dlast), T, H, N, V);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     if constexpr (TC == 2)
         fz_go(prep_bwd_v2<TI>, SM_B2V2, grid, st, CP<TI>(v), CP<float>(beta), CP<TM>(Tm), CP<TM>(dvt), MP<TI>(dv), MP<TM>(dT),
