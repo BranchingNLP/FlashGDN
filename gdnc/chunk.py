@@ -1,0 +1,138 @@
+"""
+chunk.py — Gated DeltaNet in forma A BLOCCHI (per il training veloce): PyTorch + un kernel CUDA nostro.
+
+  - le parti parallele (dentro ogni blocco di 64 token: γ, L, A, T = (I − A)⁻¹, u, w, attn, output)
+    sono moltiplicazioni tra matrici su tutti i blocchi insieme (_prep e _post);
+  - il passaggio di stato da un blocco al successivo (l'unica parte in sequenza) è il kernel statepass,
+    con il suo backward. L'autograd di PyTorch fa il resto.
+
+_prep e _post passano da torch.compile (le decine di piccole operazioni elemento per elemento diventano
+pochi kernel fusi). GDNC_COMPILE=0 per disattivarlo (es. per fare debug).
+Con K = 64 e V multiplo di 32 (Grace) si usa la versione FUSA (gdnc_fused.cuh): anche le parti parallele
+sono kernel nostri, con i tensor core in TF32 (TF32 = False → fp32 normale). GDNC_FUSED=0 per disattivarla.
+Limiti del kernel di stato: K ≤ 64.
+"""
+import os
+
+import torch
+import torch.nn.functional as F
+
+C = 64
+TF32 = True          # tensor core nei kernel fusi (come fla); False = fp32 pieno, per i controlli
+
+
+class _StatePass(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, u, w, kd, last, s0):
+        from . import _load
+        vnew, sst, sfin = _load().statepass_forward(u, w, kd, last, s0)
+        ctx.save_for_backward(w, kd, last, vnew, sst)
+        ctx.has_s0 = s0 is not None
+        return vnew, sst, sfin
+
+    @staticmethod
+    def backward(ctx, dvnew, dsst, dsfin):
+        from . import _load
+        w, kd, last, vnew, sst = ctx.saved_tensors
+        f = lambda x: None if x is None else x.float().contiguous()
+        dvnew = torch.zeros_like(vnew) if dvnew is None else f(dvnew)
+        dvt, dsnext, ds0 = _load().statepass_backward(w, kd, last, dvnew, f(dsst), f(dsfin))
+        #   v_new = u − w·S          → du = dvt,  dw = −dvt · Sᵀ
+        #   S' = last·S + kdᵀ·v_new  → dkd = v_new · dS'ᵀ,  dlast = Σ dS' ⊙ S
+        du = dvt
+        dw = -(dvt @ sst.transpose(-1, -2))
+        dkd = vnew @ dsnext.transpose(-1, -2)
+        dlast = (dsnext * sst).sum((-1, -2))
+        return du, dw, dkd, dlast, (ds0 if ctx.has_s0 else None)
+
+
+class _Fused(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, k, v, beta, g, s0, scale, tc):
+        from . import _load
+        o, sfin, Tm, gcs, attn, sst, vnew, w, kd, last = _load().fused_forward(q, k, v, beta, g, s0, scale, tc)
+        ctx.save_for_backward(q, k, v, beta, Tm, gcs, attn, sst, vnew, w, kd, last)
+        ctx.scale, ctx.tc, ctx.has_s0 = scale, tc, s0 is not None
+        return o, sfin
+
+    @staticmethod
+    def backward(ctx, dO, dsfin):
+        from . import _load
+        saved = ctx.saved_tensors
+        f = lambda x: None if x is None else x.float().contiguous()
+        dO = torch.zeros_like(saved[2]) if dO is None else f(dO)
+        dq, dk, dv, db, dg, ds0 = _load().fused_backward(*saved, dO, f(dsfin), ctx.scale, ctx.tc)
+        return dq, dk, dv, db, dg, (ds0 if ctx.has_s0 else None), None, None
+
+
+def _prep(q, k, v, beta, g, scale: float):
+    """[B,T,H,·] → tutto quello che serve al passaggio di stato e agli output, per blocchi [B·H, N, C, ·]."""
+    B, T, H, K = q.shape
+    V = v.shape[-1]
+    q, k, v, g, beta = (x.transpose(1, 2).float() for x in (q, k, v, g, beta))       # [B, H, T, ...]
+    pad = (C - T % C) % C
+    if pad:                                                                         # token finti: non cambiano niente
+        q, k, v = (F.pad(x, (0, 0, 0, pad)) for x in (q, k, v))
+        g, beta = F.pad(g, (0, pad)), F.pad(beta, (0, pad))
+    N = q.shape[2] // C
+    q, k, v = (x.reshape(B * H, N, C, -1) for x in (q, k, v))
+    g, beta = g.reshape(B * H, N, C), beta.reshape(B * H, N, C)
+
+    q = q * scale
+    gc = g.cumsum(-1)                                                               # γ
+    tril = torch.ones(C, C, dtype=torch.bool, device=q.device).tril()
+    diff = gc[..., :, None] - gc[..., None, :]
+    L = torch.where(tril, diff, torch.full_like(diff, -float("inf"))).exp()         # e^(γi−γj) sotto la diagonale
+    k_beta = k * beta[..., None]
+    A = (-(k_beta @ k.transpose(-1, -2)) * L).masked_fill(~tril.tril(-1), 0.0)       # strettamente inferiore
+    eye = torch.eye(C, device=q.device, dtype=q.dtype)
+    Tm = torch.linalg.solve_triangular(eye - A, eye.expand_as(A), upper=False, unitriangular=True)
+    eg = gc.exp()[..., None]
+    u = Tm @ (v * beta[..., None])
+    w = Tm @ (k_beta * eg)
+    attn = (q @ k.transpose(-1, -2)) * L
+    q_dec = q * eg
+    k_dec = k * (gc[..., -1:] - gc).exp()[..., None]
+    last = gc[..., -1].exp()
+    return u.contiguous(), w.contiguous(), k_dec.contiguous(), last.contiguous(), q_dec, attn
+
+
+def _post(q_dec, sst, attn, vnew, B: int, T: int, H: int):
+    o = q_dec @ sst + attn @ vnew                                                   # [B·H, N, C, V]
+    V = o.shape[-1]
+    return o.reshape(B, H, -1, V)[:, :, :T].transpose(1, 2)
+
+
+_compiled = {}
+
+
+def _fn(name):
+    f = {"prep": _prep, "post": _post}[name]
+    if os.environ.get("GDNC_COMPILE", "1") == "0":
+        return f
+    if name not in _compiled:
+        try:
+            _compiled[name] = torch.compile(f, dynamic=False)
+        except Exception:
+            _compiled[name] = f
+    return _compiled[name]
+
+
+def gdn_chunk(q, k, v, beta, g, scale=None, initial_state=None, output_final_state=False):
+    """Stessa interfaccia di gdn_recurrent: q, k [B,T,H,K], v [B,T,H,V], beta, g [B,T,H]."""
+    B, T, H, K = q.shape
+    V = v.shape[-1]
+    dtype = v.dtype
+    scale = K ** -0.5 if scale is None else float(scale)
+
+    if K == 64 and V % 32 == 0 and os.environ.get("GDNC_FUSED", "1") != "0":
+        f = lambda x: x.float().contiguous()
+        s0 = None if initial_state is None else f(initial_state)
+        o, sfin = _Fused.apply(f(q), f(k), f(v), f(beta), f(g), s0, scale, bool(TF32))
+        return o.to(dtype), (sfin if output_final_state else None)
+
+    u, w, k_dec, last, q_dec, attn = _fn("prep")(q, k, v, beta, g, scale)
+    s0 = None if initial_state is None else initial_state.float().reshape(B * H, K, V).contiguous()
+    vnew, sst, sfin = _StatePass.apply(u, w, k_dec, last, s0)
+    o = _fn("post")(q_dec, sst, attn, vnew, B, T, H)
+    return o.to(dtype), (sfin.view(B, H, K, V) if output_final_state else None)

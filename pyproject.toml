@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gdnc"
+version = "0.1.0"
+description = "Gated DeltaNet written from scratch in C and CUDA: recurrent and chunked forms, forward and backward"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Michelangelo Di Nicola" }]
+requires-python = ">=3.9"
+dependencies = ["torch>=2.1", "ninja"]
+
+[project.urls]
+Homepage = "https://github.com/BranchingNLP/gdnc"
+
+[tool.setuptools]
+packages = ["gdnc"]
+
+[tool.setuptools.package-data]
+gdnc = ["*.cu", "*.cuh"]

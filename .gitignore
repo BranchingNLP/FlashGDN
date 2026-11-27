@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+*.so
+*.o
+gdnc_test
+gdnc_bwd_test
+.venv/
