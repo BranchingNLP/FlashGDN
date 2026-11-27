@@ -9,7 +9,7 @@ chunk.py — Gated DeltaNet in forma A BLOCCHI (per il training veloce): PyTorch
 _prep e _post passano da torch.compile (le decine di piccole operazioni elemento per elemento diventano
 pochi kernel fusi). GDNC_COMPILE=0 per disattivarlo (es. per fare debug).
 Con K = 64 e V multiplo di 32 (Grace) si usa la versione FUSA (gdnc_fused.cuh): anche le parti parallele
-sono kernel nostri, con i tensor core in TF32 (TF32 = False → fp32 normale). GDNC_FUSED=0 per disattivarla.
+sono kernel nostri, con i tensor core (MODE = "bf16" | "tf32" | "fp32"). GDNC_FUSED=0 per disattivarla.
 Limiti del kernel di stato: K ≤ 64.
 """
 import os
@@ -18,7 +18,9 @@ import torch
 import torch.nn.functional as F
 
 C = 64
-TF32 = True          # tensor core nei kernel fusi (come fla); False = fp32 pieno, per i controlli
+_TI = (torch.float32, torch.bfloat16, torch.float16)
+MODE = "bf16"        # kernel fusi: "bf16" tensor core bf16 (come fla) | "tf32" tensor core TF32 | "fp32" esatto, per i controlli
+_MODES = {"fp32": 0, "tf32": 1, "bf16": 2}
 
 
 class _StatePass(torch.autograd.Function):
@@ -48,11 +50,11 @@ class _StatePass(torch.autograd.Function):
 
 class _Fused(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, beta, g, s0, scale, tc):
+    def forward(ctx, q, k, v, beta, g, s0, scale, mode):
         from . import _load
-        o, sfin, Tm, gcs, attn, sst, vnew, w, kd, last = _load().fused_forward(q, k, v, beta, g, s0, scale, tc)
+        o, sfin, Tm, gcs, attn, sst, vnew, w, kd, last = _load().fused_forward(q, k, v, beta, g, s0, scale, mode)
         ctx.save_for_backward(q, k, v, beta, Tm, gcs, attn, sst, vnew, w, kd, last)
-        ctx.scale, ctx.tc, ctx.has_s0 = scale, tc, s0 is not None
+        ctx.scale, ctx.mode, ctx.has_s0 = scale, mode, s0 is not None
         return o, sfin
 
     @staticmethod
@@ -60,8 +62,8 @@ class _Fused(torch.autograd.Function):
         from . import _load
         saved = ctx.saved_tensors
         f = lambda x: None if x is None else x.float().contiguous()
-        dO = torch.zeros_like(saved[2]) if dO is None else f(dO)
-        dq, dk, dv, db, dg, ds0 = _load().fused_backward(*saved, dO, f(dsfin), ctx.scale, ctx.tc)
+        dO = torch.zeros_like(saved[2]) if dO is None else dO.to(saved[0].dtype).contiguous()
+        dq, dk, dv, db, dg, ds0 = _load().fused_backward(*saved, dO, f(dsfin), ctx.scale, ctx.mode)
         return dq, dk, dv, db, dg, (ds0 if ctx.has_s0 else None), None, None
 
 
@@ -126,9 +128,12 @@ def gdn_chunk(q, k, v, beta, g, scale=None, initial_state=None, output_final_sta
     scale = K ** -0.5 if scale is None else float(scale)
 
     if K == 64 and V % 32 == 0 and os.environ.get("GDNC_FUSED", "1") != "0":
+        # q, k, v restano nel loro tipo (bf16/fp16 letti direttamente dai kernel, convertiti in memoria condivisa)
+        ti = q.dtype if (q.dtype in _TI and k.dtype == q.dtype and v.dtype == q.dtype) else torch.float32
+        t = lambda x: x.to(ti).contiguous()
         f = lambda x: x.float().contiguous()
         s0 = None if initial_state is None else f(initial_state)
-        o, sfin = _Fused.apply(f(q), f(k), f(v), f(beta), f(g), s0, scale, bool(TF32))
+        o, sfin = _Fused.apply(t(q), t(k), t(v), f(beta), f(g), s0, scale, _MODES[MODE])
         return o.to(dtype), (sfin if output_final_state else None)
 
     u, w, k_dec, last, q_dec, attn = _fn("prep")(q, k, v, beta, g, scale)

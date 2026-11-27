@@ -78,7 +78,12 @@ The CUDA code is compiled on first import with `torch.utils.cpp_extension` (need
 and cached afterwards.
 
 Options:
-- `gdnc.chunk.TF32 = False` — full fp32 in the fused kernels (slower, exact to ~1e-7)
+- `gdnc.chunk.MODE` — what the fused kernels multiply with:
+  `"bf16"` (default) bf16 tensor cores via `mma.sync`, like fla; `"tf32"` TF32 tensor cores via `wmma`;
+  `"fp32"` no tensor cores and fp32 intermediates (slow, exact to ~1e-7, for checking).
+  With `"bf16"`/`"tf32"` the large intermediates (u, w, T, attn, per-chunk states) are stored in bf16;
+  all accumulation inside the kernels, and the recurrent state, stay in fp32.
+- Inputs `q, k, v` can be fp32, bf16 or fp16: the kernels read them directly and `o, dq, dk, dv` come back in the same dtype.
 - `GDNC_FUSED=0` — use the PyTorch + state-kernel path instead of the fused kernels
 - `GDNC_COMPILE=0` — disable `torch.compile` on that path
 

@@ -146,70 +146,156 @@ std::vector<torch::Tensor> statepass_backward(torch::Tensor w, torch::Tensor kd,
 }
 
 // ── forma a blocchi FUSA ─────────────────────────────────────────────────────────────────────────
+// q, k, v (e dO) in float32, bf16 o fp16 (tutti uguali); β e g in float32. o, dq, dk, dv nel tipo di q.
+#define CHECK_TI(x) TORCH_CHECK((x).is_cuda() && (x).is_contiguous() && \
+    ((x).scalar_type() == torch::kFloat32 || (x).scalar_type() == torch::kBFloat16 || (x).scalar_type() == torch::kHalf), \
+    #x " deve essere un tensore CUDA contiguo float32, bf16 o fp16")
+
+template <class F>
+static void fz_dispatch(at::ScalarType t, F f) {
+    if (t == torch::kBFloat16) f(__nv_bfloat16{});
+    else if (t == torch::kHalf) f(__half{});
+    else f(float{});
+}
+template <class T> static const T* CP(const torch::Tensor& x) { return reinterpret_cast<const T*>(x.data_ptr()); }
+template <class T> static T* MP(torch::Tensor& x) { return reinterpret_cast<T*>(x.data_ptr()); }
+
+template <int TC, class TI>
+static void fused_fwd_impl(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v, torch::Tensor& beta, torch::Tensor& g,
+                           const float* s0p, torch::Tensor& Tm, torch::Tensor& gcs, torch::Tensor& u, torch::Tensor& w,
+                           torch::Tensor& kd, torch::Tensor& last, torch::Tensor& attn, torch::Tensor& sst,
+                           torch::Tensor& vnew, torch::Tensor& sfin, torch::Tensor& o, int T, int H, int N, int V, float scale) {
+    using TM = gdnc_fz::TMt<TC>;
+    using namespace gdnc_fz;
+    auto st = at::cuda::getCurrentCUDAStream();
+    const dim3 grid(N, q.size(0) * H);
+    const int BH = q.size(0) * H;
+    fz_go(prep_fwd<TC, TI>, SM_F1, grid, st, CP<TI>(k), CP<TI>(v), CP<float>(beta), CP<float>(g), MP<TM>(Tm), MP<float>(gcs),
+          MP<TM>(u), MP<TM>(w), MP<TM>(kd), MP<float>(last), T, H, N, V);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if constexpr (TC != 0)      // intermedi bf16: passaggio di stato sui tensor core
+        statepass_tc_fwd_launch(CP<TM>(u), CP<TM>(w), CP<TM>(kd), CP<float>(last), s0p, MP<TM>(vnew), MP<TM>(sst),
+                                MP<float>(sfin), BH, N, V, st);
+    else
+        statepass_fwd_launch<TM>(CP<TM>(u), CP<TM>(w), CP<TM>(kd), CP<float>(last), s0p, MP<TM>(vnew), MP<TM>(sst),
+                                 MP<float>(sfin), BH, N, 64, V, st);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    fz_go(out_fwd<TC, TI>, SM_F2, grid, st, CP<TI>(q), CP<TI>(k), CP<float>(gcs), CP<TM>(sst), CP<TM>(vnew), MP<TI>(o),
+          MP<TM>(attn), T, H, N, V, scale);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 // ritorna {o, s_fin, T, γ, attn, Sst, v_new, w, kd, last}  (tutto tranne o e s_fin serve al backward)
+// mode: 0 = fp32 (intermedi float32, niente tensor core), 1 = tensor core TF32, 2 = tensor core bf16 (come fla).
+// Con mode 1 e 2 gli intermedi sono bf16.
 std::vector<torch::Tensor> fused_forward(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor beta,
-                                         torch::Tensor g, c10::optional<torch::Tensor> s0, double scale, bool tc) {
-    CHECK_IN(q); CHECK_IN(k); CHECK_IN(v); CHECK_IN(beta); CHECK_IN(g);
+                                         torch::Tensor g, c10::optional<torch::Tensor> s0, double scale, int64_t mode) {
+    CHECK_TI(q); CHECK_TI(k); CHECK_TI(v); CHECK_IN(beta); CHECK_IN(g);
+    TORCH_CHECK(k.scalar_type() == q.scalar_type() && v.scalar_type() == q.scalar_type(), "q, k, v dello stesso tipo");
     const int B = q.size(0), T = q.size(1), H = q.size(2), K = q.size(3), V = v.size(3);
     TORCH_CHECK(fused_ok(K, V), "forma fusa: K = 64 e V multiplo di 32");
     const int N = (T + FZ_C - 1) / FZ_C, BH = B * H;
-    auto op = q.options();
-    auto Tm = torch::empty({BH, N, 64, 64}, op), gcs = torch::empty({BH, N, 64}, op);
-    auto u = torch::empty({BH, N, 64, V}, op), w = torch::empty({BH, N, 64, 64}, op), kd = torch::empty_like(w);
-    auto last = torch::empty({BH, N}, op), attn = torch::empty({BH, N, 64, 64}, op);
-    auto sst = torch::empty({BH, N, 64, V}, op), vnew = torch::empty_like(u), sfin = torch::empty({BH, 64, V}, op);
-    auto o = torch::empty({B, T, H, V}, op);
+    TORCH_CHECK(mode >= 0 && mode <= 2, "mode: 0 fp32, 1 tf32, 2 bf16");
+    auto of = beta.options(), om = beta.options().dtype(mode ? torch::kBFloat16 : torch::kFloat32);
+    auto Tm = torch::empty({BH, N, 64, 64}, om), gcs = torch::empty({BH, N, 64}, of);
+    auto u = torch::empty({BH, N, 64, V}, om), w = torch::empty({BH, N, 64, 64}, om), kd = torch::empty_like(w);
+    auto last = torch::empty({BH, N}, of), attn = torch::empty({BH, N, 64, 64}, om);
+    auto sst = torch::empty({BH, N, 64, V}, om), vnew = torch::empty_like(u), sfin = torch::empty({BH, 64, V}, of);
+    auto o = torch::empty({B, T, H, V}, q.options());
     const float* s0p = nullptr;
     if (s0.has_value() && s0->defined()) { CHECK_IN(*s0); s0p = s0->data_ptr<float>(); }
-    auto st = at::cuda::getCurrentCUDAStream();
-    const dim3 grid(N, BH);
-    FZ_LAUNCH(prep_fwd, gdnc_fz::SM_F1, k.data_ptr<float>(), v.data_ptr<float>(), beta.data_ptr<float>(), g.data_ptr<float>(),
-              Tm.data_ptr<float>(), gcs.data_ptr<float>(), u.data_ptr<float>(), w.data_ptr<float>(), kd.data_ptr<float>(),
-              last.data_ptr<float>(), T, H, N, V);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    statepass_fwd_launch(u.data_ptr<float>(), w.data_ptr<float>(), kd.data_ptr<float>(), last.data_ptr<float>(), s0p,
-                         vnew.data_ptr<float>(), sst.data_ptr<float>(), sfin.data_ptr<float>(), BH, N, 64, V, st);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    FZ_LAUNCH(out_fwd, gdnc_fz::SM_F2, q.data_ptr<float>(), k.data_ptr<float>(), gcs.data_ptr<float>(), sst.data_ptr<float>(),
-              vnew.data_ptr<float>(), o.data_ptr<float>(), attn.data_ptr<float>(), T, H, N, V, (float)scale);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    fz_dispatch(q.scalar_type(), [&](auto tag) {
+        using TI = decltype(tag);
+#define FWD_ARGS q, k, v, beta, g, s0p, Tm, gcs, u, w, kd, last, attn, sst, vnew, sfin, o, T, H, N, V, (float)scale
+        if (mode == 2) fused_fwd_impl<2, TI>(FWD_ARGS);
+        else if (mode == 1) fused_fwd_impl<1, TI>(FWD_ARGS);
+        else fused_fwd_impl<0, TI>(FWD_ARGS);
+#undef FWD_ARGS
+    });
     return {o, sfin.view({B, H, 64, V}), Tm, gcs, attn, sst, vnew, w, kd, last};
+}
+
+template <int TC, class TI>
+static void fused_bwd_impl(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v, torch::Tensor& beta, torch::Tensor& Tm,
+                           torch::Tensor& gcs, torch::Tensor& attn, torch::Tensor& sst, torch::Tensor& vnew,
+                           torch::Tensor& w, torch::Tensor& kd, torch::Tensor& last, torch::Tensor& dO, const float* dsfp,
+                           torch::Tensor& dvext, torch::Tensor& dsst, torch::Tensor& dq, torch::Tensor& dkp,
+                           torch::Tensor& dgcp, torch::Tensor& dvt, torch::Tensor& dsnext, torch::Tensor& ds0,
+                           torch::Tensor& dw, torch::Tensor& dkd, torch::Tensor& dlast, torch::Tensor& dv, torch::Tensor& dT,
+                           torch::Tensor& dbv, torch::Tensor& dk, torch::Tensor& dbeta, torch::Tensor& dg,
+                           int T, int H, int N, int V, float scale) {
+    using TM = gdnc_fz::TMt<TC>;
+    using namespace gdnc_fz;
+    auto st = at::cuda::getCurrentCUDAStream();
+    const int BH = q.size(0) * H;
+    const dim3 grid(N, BH);
+    fz_go(out_bwd_a<TC, TI>, SM_B1A, grid, st, CP<TI>(q), CP<float>(gcs), CP<TM>(attn), CP<TI>(dO), MP<TM>(dvext),
+          MP<TM>(dsst), T, H, N, V, scale);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if constexpr (TC == 2)
+        fz_go(out_bwd_b2<TI>, SM_B1B2, grid, st, CP<TI>(q), CP<TI>(k), CP<float>(gcs), CP<TM>(attn), CP<TI>(dO),
+              CP<TM>(sst), CP<TM>(vnew), MP<TI>(dq), MP<TM>(dkp), MP<float>(dgcp), T, H, N, V, scale);
+    else
+        fz_go(out_bwd_b<TC, TI>, SM_B1B, grid, st, CP<TI>(q), CP<TI>(k), CP<float>(gcs), CP<TM>(attn), CP<TI>(dO),
+              CP<TM>(sst), CP<TM>(vnew), MP<TI>(dq), MP<TM>(dkp), MP<float>(dgcp), T, H, N, V, scale);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if constexpr (TC != 0)
+        statepass_tc_bwd_launch(CP<TM>(w), CP<TM>(kd), CP<float>(last), CP<TM>(dvext), CP<TM>(dsst), dsfp, MP<TM>(dvt),
+                                MP<TM>(dsnext), MP<float>(ds0), BH, N, V, st);
+    else
+        statepass_bwd_launch<TM>(CP<TM>(w), CP<TM>(kd), CP<float>(last), CP<TM>(dvext), CP<TM>(dsst), dsfp, MP<TM>(dvt),
+                                 MP<TM>(dsnext), MP<float>(ds0), BH, N, 64, V, st);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    fz_go(prep_bwd_a<TC>, SM_B2A, grid, st, CP<TM>(dvt), CP<TM>(sst), CP<TM>(vnew), CP<TM>(dsnext), MP<TM>(dw),
+          MP<TM>(dkd), MP<float>(dlast), T, H, N, V);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if constexpr (TC == 2)
+        fz_go(prep_bwd_v2<TI>, SM_B2V2, grid, st, CP<TI>(v), CP<float>(beta), CP<TM>(Tm), CP<TM>(dvt), MP<TI>(dv), MP<TM>(dT),
+              MP<float>(dbv), T, H, N, V);
+    else
+        fz_go(prep_bwd_v<TC, TI>, SM_B2V, grid, st, CP<TI>(v), CP<float>(beta), CP<TM>(Tm), CP<TM>(dvt), MP<TI>(dv), MP<TM>(dT),
+              MP<float>(dbv), T, H, N, V);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if constexpr (TC == 2)
+        fz_go(prep_bwd_b2<TI>, SM_B2B2, grid, st, CP<TI>(k), CP<float>(beta), CP<float>(gcs), CP<TM>(Tm), CP<TM>(dw),
+              CP<TM>(dkd), CP<float>(dlast), CP<TM>(dT), CP<TM>(dkp), CP<float>(dgcp), CP<float>(dbv), MP<TI>(dk),
+              MP<float>(dbeta), MP<float>(dg), T, H, N);
+    else
+        fz_go(prep_bwd_b<TC, TI>, SM_B2B, grid, st, CP<TI>(k), CP<float>(beta), CP<float>(gcs), CP<TM>(Tm), CP<TM>(dw),
+              CP<TM>(dkd), CP<float>(dlast), CP<TM>(dT), CP<TM>(dkp), CP<float>(dgcp), CP<float>(dbv), MP<TI>(dk),
+              MP<float>(dbeta), MP<float>(dg), T, H, N);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 // ritorna {dq, dk, dv, dbeta, dg, ds0}
 std::vector<torch::Tensor> fused_backward(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor beta,
                                           torch::Tensor Tm, torch::Tensor gcs, torch::Tensor attn, torch::Tensor sst,
                                           torch::Tensor vnew, torch::Tensor w, torch::Tensor kd, torch::Tensor last,
-                                          torch::Tensor dO, c10::optional<torch::Tensor> ds_fin, double scale, bool tc) {
-    CHECK_IN(q); CHECK_IN(k); CHECK_IN(v); CHECK_IN(beta); CHECK_IN(dO);
+                                          torch::Tensor dO, c10::optional<torch::Tensor> ds_fin, double scale, int64_t mode) {
+    CHECK_TI(q); CHECK_TI(k); CHECK_TI(v); CHECK_IN(beta); CHECK_TI(dO);
+    TORCH_CHECK(dO.scalar_type() == q.scalar_type(), "dO dello stesso tipo di q");
+    TORCH_CHECK(mode >= 0 && mode <= 2, "mode: 0 fp32, 1 tf32, 2 bf16");
+    TORCH_CHECK(Tm.scalar_type() == (mode ? torch::kBFloat16 : torch::kFloat32), "tensori salvati di un altro tipo (mode)");
     const int B = q.size(0), T = q.size(1), H = q.size(2), V = v.size(3);
     const int N = (T + FZ_C - 1) / FZ_C, BH = B * H;
-    auto op = q.options();
-    auto dvext = torch::empty({BH, N, 64, V}, op), dsst = torch::empty_like(dvext);
-    auto dq = torch::empty_like(q), dkp = torch::empty({BH, N, 64, 64}, op), dgcp = torch::empty({BH, N, 64}, op);
-    auto dvt = torch::empty_like(dvext), dsnext = torch::empty_like(dvext), ds0 = torch::empty({BH, 64, V}, op);
-    auto dw = torch::empty({BH, N, 64, 64}, op), dkd = torch::empty_like(dw), dlast = torch::empty({BH, N}, op);
-    auto dv = torch::empty_like(v), dT = torch::empty_like(dw), dbv = torch::empty({BH, N, 64}, op);
+    auto of = beta.options(), om = Tm.options();
+    auto dvext = torch::empty({BH, N, 64, V}, om), dsst = torch::empty_like(dvext);
+    auto dq = torch::empty_like(q), dkp = torch::empty({BH, N, 64, 64}, om), dgcp = torch::empty({BH, N, 64}, of);
+    auto dvt = torch::empty_like(dvext), dsnext = torch::empty_like(dvext), ds0 = torch::empty({BH, 64, V}, of);
+    auto dw = torch::empty({BH, N, 64, 64}, om), dkd = torch::empty_like(dw), dlast = torch::empty({BH, N}, of);
+    auto dv = torch::empty_like(v), dT = torch::empty_like(dw), dbv = torch::empty({BH, N, 64}, of);
     auto dk = torch::empty_like(k), dbeta = torch::empty_like(beta), dg = torch::empty_like(beta);
     const float* dsfp = nullptr;
     if (ds_fin.has_value() && ds_fin->defined()) { CHECK_IN(*ds_fin); dsfp = ds_fin->data_ptr<float>(); }
-    auto st = at::cuda::getCurrentCUDAStream();
-    const dim3 grid(N, BH);
-    auto P = [](torch::Tensor& x) { return x.data_ptr<float>(); };
-    FZ_LAUNCH(out_bwd_a, gdnc_fz::SM_B1A, P(q), P(gcs), P(attn), P(dO), P(dvext), P(dsst), T, H, N, V, (float)scale);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    FZ_LAUNCH(out_bwd_b, gdnc_fz::SM_B1B, P(q), P(k), P(gcs), P(attn), P(dO), P(sst), P(vnew),
-              P(dq), P(dkp), P(dgcp), T, H, N, V, (float)scale);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    statepass_bwd_launch(P(w), P(kd), P(last), P(dvext), P(dsst), dsfp, P(dvt), P(dsnext), P(ds0), BH, N, 64, V, st);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    FZ_LAUNCH(prep_bwd_a, gdnc_fz::SM_B2A, P(dvt), P(sst), P(vnew), P(dsnext), P(dw), P(dkd), P(dlast), T, H, N, V);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    FZ_LAUNCH(prep_bwd_v, gdnc_fz::SM_B2V, P(v), P(beta), P(Tm), P(dvt), P(dv), P(dT), P(dbv), T, H, N, V);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    FZ_LAUNCH(prep_bwd_b, gdnc_fz::SM_B2B, P(k), P(beta), P(gcs), P(Tm), P(dw), P(dkd), P(dlast), P(dT), P(dkp), P(dgcp), P(dbv),
-              P(dk), P(dbeta), P(dg), T, H, N);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    fz_dispatch(q.scalar_type(), [&](auto tag) {
+        using TI = decltype(tag);
+#define BWD_ARGS q, k, v, beta, Tm, gcs, attn, sst, vnew, w, kd, last, dO, dsfp, dvext, dsst, dq, dkp, \
+                 dgcp, dvt, dsnext, ds0, dw, dkd, dlast, dv, dT, dbv, dk, dbeta, dg, T, H, N, V, (float)scale
+        if (mode == 2) fused_bwd_impl<2, TI>(BWD_ARGS);
+        else if (mode == 1) fused_bwd_impl<1, TI>(BWD_ARGS);
+        else fused_bwd_impl<0, TI>(BWD_ARGS);
+#undef BWD_ARGS
+    });
     return {dq, dk, dv, dbeta, dg, ds0.view({B, H, 64, V})};
 }
 
