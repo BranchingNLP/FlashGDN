@@ -68,3 +68,4 @@ def gdn_recurrent(q, k, v, beta, g, scale=None, initial_state=None, output_final
 
 
 from .chunk import gdn_chunk  # noqa: E402  forma a blocchi (training veloce)
+from .fla_compat import chunk_gated_delta_rule, patch_fla, unpatch_fla  # noqa: E402  interfaccia di fla

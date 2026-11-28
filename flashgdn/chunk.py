@@ -133,7 +133,8 @@ def gdn_chunk(q, k, v, beta, g, scale=None, initial_state=None, output_final_sta
         t = lambda x: x.to(ti).contiguous()
         f = lambda x: x.float().contiguous()
         s0 = None if initial_state is None else f(initial_state)
-        o, sfin = _Fused.apply(t(q), t(k), t(v), f(beta), f(g), s0, scale, _MODES[MODE])
+        mode = _MODES[MODE] if torch.cuda.get_device_capability(q.device)[0] >= 8 else 0   # tensor core solo da sm_80
+        o, sfin = _Fused.apply(t(q), t(k), t(v), f(beta), f(g), s0, scale, mode)
         return o.to(dtype), (sfin if output_final_state else None)
 
     u, w, k_dec, last, q_dec, attn = _fn("prep")(q, k, v, beta, g, scale)

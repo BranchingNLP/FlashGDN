@@ -57,12 +57,32 @@ __device__ __forceinline__ float4 flashgdn_ld4(const __nv_bfloat16* p) {
     return make_float4(a.x, a.y, b.x, b.y);
 }
 
+// FGDN_AMPERE: istruzioni da sm_80 in su (cp.async, mma.sync bf16, wmma TF32). Sulle GPU più vecchie
+// (es. T4, sm_75) si compila una versione semplice: copie sincrone e solo la modalità fp32.
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#define FGDN_AMPERE 1
+#else
+#define FGDN_AMPERE 0
+#endif
+
 __device__ __forceinline__ void flashgdn_cp16(void* smem, const void* gmem) {
+#if FGDN_AMPERE
     const unsigned sa = (unsigned)__cvta_generic_to_shared(smem);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(gmem));
+#else
+    *reinterpret_cast<int4*>(smem) = *reinterpret_cast<const int4*>(gmem);     // copia sincrona
+#endif
 }
-__device__ __forceinline__ void flashgdn_cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void flashgdn_cp_wait() { asm volatile("cp.async.wait_group 0;\n" ::); }
+__device__ __forceinline__ void flashgdn_cp_commit() {
+#if FGDN_AMPERE
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+__device__ __forceinline__ void flashgdn_cp_wait() {
+#if FGDN_AMPERE
+    asm volatile("cp.async.wait_group 0;\n" ::);
+#endif
+}
 
 // carica una matrice [C][K] del blocco di token in memoria condivisa [C][64] (zeri oltre K).
 // K = 64: copia ASINCRONA (cp.async, 16 byte alla volta) → la GPU la fa mentre i thread calcolano.

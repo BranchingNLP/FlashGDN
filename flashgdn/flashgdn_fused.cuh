@@ -36,9 +36,13 @@ __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
 }
 // tensor core bf16: D[16×8] += A[16×16] · B[16×8], accumulo in float32
 __device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, const uint32_t* b) {
+#if !FGDN_AMPERE
+    __trap();                                       // mai usato sotto sm_80: lì la modalità è sempre fp32
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
 }
 
 // posizione degli elementi del tile di uscita di un warp (stessa mappa di mm<2> / mma_acc):
@@ -130,6 +134,9 @@ __device__ __forceinline__ void mm(const EA* A, int lda, const EB* B, int ldb, f
         }
         __syncthreads();
     } else if constexpr (TC == 1) {
+#if !FGDN_AMPERE
+        __trap();
+#else
         constexpr int TJ = NC / 16, NTILE = 4 * TJ, MT = (NTILE + 7) / 8;
         const int warp = t / 32;
         wmma::fragment<wmma::accumulator, 16, 16, 8, float> cf[MT];
@@ -171,6 +178,7 @@ __device__ __forceinline__ void mm(const EA* A, int lda, const EB* B, int ldb, f
             }
         }
         __syncthreads();
+#endif
     } else {
         constexpr int CJ = NC / 4, NMT = 16 * CJ;              // micro-blocchi 4×4, al più uno per thread
         const bool has = t < NMT;

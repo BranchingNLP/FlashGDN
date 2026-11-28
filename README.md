@@ -1,6 +1,6 @@
 # FlashGDN
 
-[![PyPI](https://img.shields.io/pypi/v/flashgdn)](https://pypi.org/project/flashgdn/)
+[![PyPI](https://img.shields.io/pypi/v/flashgdn)](https://pypi.org/project/flashgdn/) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/BranchingNLP/FlashGDN/blob/main/notebooks/flashgdn_colab.ipynb)
 
 **Gated DeltaNet written from scratch** — first in plain C, then in CUDA, packaged as a PyTorch library.
 Built for [Grace](https://huggingface.co/BranchingNLP), BranchingNLP's family of small hybrid language models.
@@ -15,6 +15,20 @@ o.sum().backward()
 # inference / decoding: recurrent form, state kept in registers
 o, state = gdn_recurrent(q, k, v, beta, g, initial_state=state, output_final_state=True)
 ```
+
+### Drop-in for fla
+
+Already using [fla](https://github.com/fla-org/flash-linear-attention)? One line swaps its Gated DeltaNet kernels
+for FlashGDN's, everything else in your model stays the same:
+
+```python
+import flashgdn
+flashgdn.patch_fla()        # fla.layers.GatedDeltaNet now runs on FlashGDN kernels
+# flashgdn.unpatch_fla()    # back to fla's Triton kernels
+```
+
+`flashgdn.chunk_gated_delta_rule` also takes fla's exact arguments (in-kernel gate, beta sigmoid, q/k L2 norm,
+`state_v_first`), with or without fla installed. Packed sequences (`cu_seqlens`) fall back to fla.
 
 Shapes: `q, k: [B, T, H, K]` (L2-normalised), `v: [B, T, H, V]`, `beta, g: [B, T, H]`
 (`beta ∈ (0, 1)`, `g ≤ 0` is the log-decay). Same convention as
@@ -76,8 +90,7 @@ bf16 tensor cores via hand-written `mma.sync` fragments → register accumulator
 ## Install and test
 
 ```bash
-pip install flashgdn        # kernels compile on first import: needs nvcc + ninja
-pip install -e .            # from a clone of this repo (development)
+pip install -e .            # or just put the repo on PYTHONPATH
 python3 tests/test_flashgdn_chunk.py
 python3 tests/test_flashgdn_bwd.py
 python3 tests/test_flashgdn.py
@@ -101,7 +114,9 @@ Options:
 - Fused chunked kernels: `K = 64`, `V` multiple of 32. Other shapes use the PyTorch path (`K ≤ 64`).
 - Recurrent kernels: `K ≤ 128` (optimised path for `V ≤ 128`).
 - Computation is in fp32 (inputs in bf16/fp16 are converted; the output keeps the input dtype).
-- Tested on sm_86 (RTX 3070).
+- GPUs: compute capability 7.5+ (T4 and newer). Tensor-core modes (`bf16`, `tf32`) need 8.0+ (Ampere: A100, L4, RTX 30/40/50);
+  on older GPUs the fused kernels automatically run in exact `fp32` mode. Benchmarked on sm_86 (RTX 3070);
+  numbers from other GPUs are very welcome (see the Colab notebook).
 
 ## License
 
