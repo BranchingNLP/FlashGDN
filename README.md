@@ -1,5 +1,7 @@
 # FlashGDN
 
+[![PyPI](https://img.shields.io/pypi/v/flashgdn)](https://pypi.org/project/flashgdn/)
+
 **Gated DeltaNet written from scratch** — first in plain C, then in CUDA, packaged as a PyTorch library.
 Built for [Grace](https://huggingface.co/BranchingNLP), BranchingNLP's family of small hybrid language models.
 
@@ -74,7 +76,8 @@ bf16 tensor cores via hand-written `mma.sync` fragments → register accumulator
 ## Install and test
 
 ```bash
-pip install -e .            # or just put the repo on PYTHONPATH
+pip install flashgdn        # kernels compile on first import: needs nvcc + ninja
+pip install -e .            # from a clone of this repo (development)
 python3 tests/test_flashgdn_chunk.py
 python3 tests/test_flashgdn_bwd.py
 python3 tests/test_flashgdn.py
