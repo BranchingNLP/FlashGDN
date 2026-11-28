@@ -1,6 +1,6 @@
-// gdnc_kernel.cuh — Gated DeltaNet, forma ricorrente, in CUDA (solo forward: inferenza).
+// flashgdn_kernel.cuh — Gated DeltaNet, forma ricorrente, in CUDA (solo forward: inferenza).
 //
-// È la stessa cosa di gdn_recurrent() in gdnc.c, ma con tutte le teste e tutto il batch in parallelo:
+// È la stessa cosa di gdn_recurrent() in flashgdn.c, ma con tutte le teste e tutto il batch in parallelo:
 //   - un blocco CUDA per ogni (batch, testa)
 //   - dentro il blocco, un thread per ogni colonna j dello stato S [K×V]
 //   - ogni thread tiene la SUA colonna S[:, j] nei registri (velocissimi) per tutta la sequenza
@@ -89,13 +89,13 @@ inline bool gdn_recurrent_launch(
 {
     const int threads = V >= 128 ? 128 : ((V + 31) / 32) * 32;     // multiplo di 32 (un "warp")
     const dim3 grid(B * H, (V + threads - 1) / threads);
-#define GDNC_LAUNCH(KM) gdn_recurrent_kernel<KM><<<grid, threads, 0, stream>>>( \
+#define FGDN_LAUNCH(KM) gdn_recurrent_kernel<KM><<<grid, threads, 0, stream>>>( \
         q, k, v, beta, g, s0, o, s_out, T, H, K, V, scale)
-    if (K <= 16)       GDNC_LAUNCH(16);
-    else if (K <= 32)  GDNC_LAUNCH(32);
-    else if (K <= 64)  GDNC_LAUNCH(64);
-    else if (K <= 128) GDNC_LAUNCH(128);
+    if (K <= 16)       FGDN_LAUNCH(16);
+    else if (K <= 32)  FGDN_LAUNCH(32);
+    else if (K <= 64)  FGDN_LAUNCH(64);
+    else if (K <= 128) FGDN_LAUNCH(128);
     else return false;
-#undef GDNC_LAUNCH
+#undef FGDN_LAUNCH
     return true;
 }

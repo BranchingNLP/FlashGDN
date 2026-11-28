@@ -1,7 +1,7 @@
 """
-gdnc — Gated DeltaNet in CUDA, scritto da zero. Forma ricorrente: forward (inferenza) e backward (training).
+flashgdn — Gated DeltaNet in CUDA, scritto da zero. Forma ricorrente: forward (inferenza) e backward (training).
 
-    from gdnc import gdn_recurrent
+    from flashgdn import gdn_recurrent
     o, state = gdn_recurrent(q, k, v, beta, g, initial_state=None, output_final_state=True)
     o.sum().backward()          # funziona: i gradienti arrivano a q, k, v, beta, g (e allo stato iniziale)
 
@@ -27,12 +27,12 @@ def _load():
         import hashlib
         from torch.utils.cpp_extension import load
         here = os.path.dirname(os.path.abspath(__file__))
-        # torch ricompila solo se cambia gdnc_ext.cu, non gli header inclusi: il nome contiene l'hash di TUTTI
+        # torch ricompila solo se cambia flashgdn_ext.cu, non gli header inclusi: il nome contiene l'hash di TUTTI
         # i sorgenti, così ogni modifica a un .cuh produce un'estensione nuova
         h = hashlib.sha1()
         for f in sorted(glob.glob(os.path.join(here, "*.cu")) + glob.glob(os.path.join(here, "*.cuh"))):
             h.update(open(f, "rb").read())
-        _ext = load(name=f"gdnc_ext_{h.hexdigest()[:10]}", sources=[os.path.join(here, "gdnc_ext.cu")],
+        _ext = load(name=f"flashgdn_ext_{h.hexdigest()[:10]}", sources=[os.path.join(here, "flashgdn_ext.cu")],
                     extra_cuda_cflags=["-O3", "--use_fast_math"], verbose=False)
     return _ext
 

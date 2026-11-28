@@ -1,4 +1,4 @@
-// gdnc_fused.cuh — forma a blocchi con le parti PARALLELE fuse in kernel nostri (niente tensori intermedi
+// flashgdn_fused.cuh — forma a blocchi con le parti PARALLELE fuse in kernel nostri (niente tensori intermedi
 // grandi, niente trasposizioni/pad in PyTorch). Un blocco CUDA per (blocco di 64 token, batch·testa).
 //
 // Notazione per un blocco di C = 64 token (q già moltiplicato per scale):
@@ -7,7 +7,7 @@
 //   u = T diag(β) v     w = T diag(β e^γ) k     kd = k e^(γ_last − γ)    last = e^γ_last
 //   attn_ij = (q kᵀ)_ij L_ij (i ≥ j)    q_dec = q e^γ     o = q_dec·Sst + attn·v_new
 //
-// FORWARD:  F1 prep_fwd → statepass (gdnc_chunk.cuh) → F2 out_fwd
+// FORWARD:  F1 prep_fwd → statepass (flashgdn_chunk.cuh) → F2 out_fwd
 // BACKWARD: B1a out_bwd_a, B1b out_bwd_b → statepass bwd → B2a1 prep_bwd_a, B2a2 prep_bwd_v → B2b prep_bwd_b
 // Le formule sono verificate in doppia precisione contro l'autograd (errore 1e-15).
 //
@@ -26,7 +26,7 @@
 #define FZ_C 64
 #define FZ_NT 256
 
-namespace gdnc_fz {
+namespace flashgdn_fz {
 using namespace nvcuda;
 
 // due float → due bf16 in un registro da 32 bit (il primo nei 16 bit bassi), come vuole mma.sync
@@ -1260,7 +1260,7 @@ __global__ void __launch_bounds__(FZ_NT) out_bwd_b3(const TI* __restrict__ q, co
 }
 
 // ── passaggio di stato sui tensor core (intermedi bf16, K = 64) ────────────────────────────────
-// Stesse formule di statepass_kernel (gdnc_chunk.cuh), ma le due moltiplicazioni per blocco di token sono mm bf16:
+// Stesse formule di statepass_kernel (flashgdn_chunk.cuh), ma le due moltiplicazioni per blocco di token sono mm bf16:
 //   forward:  X = u − w·S            S = last·S + kdᵀ·X
 //   backward: X = dv_est + kd·dS     dS = last·dS + dSst − wᵀ·X
 // S resta in float32 in memoria condivisa (diventa bf16 solo come operando, come in fla). 256 thread, 16 colonne.
@@ -1281,9 +1281,9 @@ __global__ void __launch_bounds__(FZ_NT) statepass_tc(
     auto load_mat = [&](bf* dst, const bf* src) {                    // 64 righe × 8 pezzi da 16 byte, asincrono
         for (int q = t; q < FZ_C * 8; q += FZ_NT) {
             const int r = q >> 3, c = (q & 7) * 8;
-            gdnc_cp16(dst + r * SP_LA + c, src + r * FZ_C + c);
+            flashgdn_cp16(dst + r * SP_LA + c, src + r * FZ_C + c);
         }
-        gdnc_cp_commit();
+        flashgdn_cp_commit();
     };
     auto load_x = [&](int n, float* xr) {                            // 64×16 valori, 4 per thread
         const size_t blk = (size_t)bh * N + n;
@@ -1312,7 +1312,7 @@ __global__ void __launch_bounds__(FZ_NT) statepass_tc(
     for (int step = 0; step < N; step++) {
         const int n = BWD ? N - 1 - step : step;
         const size_t blk = (size_t)bh * N + n;
-        gdnc_cp_wait();
+        flashgdn_cp_wait();
         __syncthreads();                                              // As, Xs, Ss pronti
         load_mat(Bs, Bm + blk * TILE);                                // arriva durante la fase 1
         for (int idx = t; idx < FZ_C * SP_CB; idx += FZ_NT) {
@@ -1321,7 +1321,7 @@ __global__ void __launch_bounds__(FZ_NT) statepass_tc(
         }
         // fase 1: X ∓= A·S   (A = w nel forward, kd nel backward)
         mm<2, false, false, 16, bf, float>(As, SP_LA, Ss, SP_LS, Xs, SP_LS, FZ_C, true, BWD ? 1.0f : -1.0f);
-        gdnc_cp_wait();
+        flashgdn_cp_wait();
         __syncthreads();                                              // Bs arrivato, As libero
         const bool more = step + 1 < N;
         if (more) {
@@ -1387,13 +1387,13 @@ template <class K>
 inline void set_smem(K kern, int bytes) {
     if (bytes > 48 * 1024) cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
 }
-}  // namespace gdnc_fz
+}  // namespace flashgdn_fz
 
 inline bool fused_ok(int K, int V) { return K == 64 && V % 32 == 0; }
 
 // lancio di un kernel con la sua memoria condivisa dinamica
 template <class Kern, class... Args>
 inline void fz_go(Kern kern, int smem, dim3 grid, cudaStream_t st, Args... args) {
-    gdnc_fz::set_smem(kern, smem);
+    flashgdn_fz::set_smem(kern, smem);
     kern<<<grid, FZ_NT, smem, st>>>(args...);
 }

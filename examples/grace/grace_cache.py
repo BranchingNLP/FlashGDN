@@ -4,7 +4,7 @@ grace_cache.py — generazione con cache per Grace (denso o MoE): il contesto si
 nuovo costa solo un passo, invece di ricalcolare tutta la chat a ogni token.
 
 Cosa tiene in memoria, per ogni strato:
-  - GDN:        lo stato S [B,H,K,V] (kernel gdnc) + gli ultimi 3 input delle convoluzioni corte q/k/v
+  - GDN:        lo stato S [B,H,K,V] (kernel flashgdn) + gli ultimi 3 input delle convoluzioni corte q/k/v
   - attenzione: le chiavi e i valori già visti (KV cache), dopo QK-norm e RoPE
 
     from grace_cache import CachedLM
@@ -13,15 +13,15 @@ Cosa tiene in memoria, per ogni strato:
     logits = c.step(next_id)           # un token alla volta
 
 Funziona con gli strati GDN di fla e con GatedDeltaNetTorch (stessi nomi dei parametri).
-Senza GPU o senza gdnc usa una versione ricorrente in PyTorch (lenta, ma serve per i test).
+Senza GPU o senza flashgdn usa una versione ricorrente in PyTorch (lenta, ma serve per i test).
 """
 import torch
 import torch.nn.functional as F
 
 try:
-    from gdnc import gdn_recurrent as _gdnc
-except Exception:                                    # niente CUDA / gdnc: fallback in PyTorch
-    _gdnc = None
+    from flashgdn import gdn_recurrent as _flashgdn
+except Exception:                                    # niente CUDA / flashgdn: fallback in PyTorch
+    _flashgdn = None
 
 
 def _recurrent_torch(q, k, v, beta, g, scale, S):
@@ -42,8 +42,8 @@ def _recurrent_torch(q, k, v, beta, g, scale, S):
 
 def _recurrent(q, k, v, beta, g, S):
     scale = q.shape[-1] ** -0.5
-    if _gdnc is not None and q.is_cuda:
-        return _gdnc(q, k, v, beta, g, scale=scale, initial_state=S, output_final_state=True)
+    if _flashgdn is not None and q.is_cuda:
+        return _flashgdn(q, k, v, beta, g, scale=scale, initial_state=S, output_final_state=True)
     return _recurrent_torch(q, k, v, beta, g, scale, S)
 
 

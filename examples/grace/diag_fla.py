@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-diag_fla.py — un modulo GatedDeltaNet di fla, stessi pesi e stesso input: nucleo fla vs nucleo GDNC (via gdnc_fla).
+diag_fla.py — un modulo GatedDeltaNet di fla, stessi pesi e stesso input: nucleo fla vs nucleo FlashGDN (via flashgdn_fla).
 Controlla NaN, confronta output e gradienti di tutti i parametri, poi i tempi fwd+bwd del modulo.
 
   cd /mnt/storage/Grace-TPU && python3 diag_fla.py
@@ -13,8 +13,8 @@ import fla.layers
 import fla.layers.gated_deltanet as m
 
 orig = m.chunk_gated_delta_rule
-import gdnc_fla                                     # noqa: E402  (sostituisce il nucleo)
-import gdnc.chunk as gch                            # noqa: E402
+import flashgdn_fla                                     # noqa: E402  (sostituisce il nucleo)
+import flashgdn.chunk as gch                            # noqa: E402
 
 torch.manual_seed(0)
 dev = "cuda"
@@ -37,9 +37,9 @@ def run(core):
 rel = lambda a, b: ((a - b).abs().max() / (b.abs().max() + 1e-12)).item()
 y0, gx0, gp0 = run(orig)
 ok = True
-for label, mode in [("GDNC bf16", "bf16"), ("GDNC TF32", "tf32"), ("GDNC fp32", "fp32")]:
+for label, mode in [("FlashGDN bf16", "bf16"), ("FlashGDN TF32", "tf32"), ("FlashGDN fp32", "fp32")]:
     gch.MODE = mode
-    y1, gx1, gp1 = run(gdnc_fla.chunk_gated_delta_rule)
+    y1, gx1, gp1 = run(flashgdn_fla.chunk_gated_delta_rule)
     none = [n for n in gp1 if gp1[n] is None and gp0[n] is not None]
     bad = [n for n in gp1 if gp1[n] is not None and not torch.isfinite(gp1[n]).all()]
     print(f"\n{label}: output {rel(y1, y0):.1e} | grad input {rel(gx1, gx0):.1e} | None: {none or '-'} | non finiti: {bad or '-'}")
@@ -61,5 +61,5 @@ def bench(core, n=10):
 
 print(f"\nmodulo GatedDeltaNet di fla, 2×2048 token, bf16, fwd+bwd:")
 print(f"  nucleo fla   {bench(orig):6.1f} ms")
-print(f"  nucleo GDNC  {bench(gdnc_fla.chunk_gated_delta_rule):6.1f} ms")
-m.chunk_gated_delta_rule = gdnc_fla.chunk_gated_delta_rule
+print(f"  nucleo FlashGDN  {bench(flashgdn_fla.chunk_gated_delta_rule):6.1f} ms")
+m.chunk_gated_delta_rule = flashgdn_fla.chunk_gated_delta_rule

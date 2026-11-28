@@ -1,12 +1,12 @@
-// gdnc_ext.cu — il "ponte" tra PyTorch e il kernel: riceve tensori torch, controlla forme e tipi, lancia il kernel.
+// flashgdn_ext.cu — il "ponte" tra PyTorch e il kernel: riceve tensori torch, controlla forme e tipi, lancia il kernel.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
-#include "gdnc_kernel.cuh"
-#include "gdnc_bwd_kernel.cuh"
-#include "gdnc_chunk.cuh"         // forma a blocchi: passaggio di stato
-#include "gdnc_fused.cuh"         // forma a blocchi con le parti parallele fuse
-#include "gdnc_opt.cuh"          // kernel ottimizzati (usati quando K ≤ 128 e V ≤ 128)
+#include "flashgdn_kernel.cuh"
+#include "flashgdn_bwd_kernel.cuh"
+#include "flashgdn_chunk.cuh"         // forma a blocchi: passaggio di stato
+#include "flashgdn_fused.cuh"         // forma a blocchi con le parti parallele fuse
+#include "flashgdn_opt.cuh"          // kernel ottimizzati (usati quando K ≤ 128 e V ≤ 128)
 
 #define CHECK_IN(x) TORCH_CHECK((x).is_cuda() && (x).is_contiguous() && (x).scalar_type() == torch::kFloat32, \
                                 #x " deve essere un tensore CUDA float32 contiguo")
@@ -22,7 +22,7 @@ std::vector<torch::Tensor> recurrent_fwd(torch::Tensor q, torch::Tensor k, torch
     const int V = v.size(3);
     TORCH_CHECK(beta.sizes() == g.sizes() && beta.dim() == 3 && beta.size(0) == B && beta.size(1) == T && beta.size(2) == H,
                 "beta e g devono essere [B, T, H]");
-    TORCH_CHECK(K <= 128, "GDNC supporta K fino a 128");
+    TORCH_CHECK(K <= 128, "FlashGDN supporta K fino a 128");
 
     const float* s0p = nullptr;
     if (s0.has_value() && s0->defined()) {
@@ -36,8 +36,8 @@ std::vector<torch::Tensor> recurrent_fwd(torch::Tensor q, torch::Tensor k, torch
     auto s_out = out_state ? torch::empty({B, H, K, V}, v.options()) : torch::Tensor();
 
     float* sp = out_state ? s_out.data_ptr<float>() : nullptr;
-    if (gdnc_opt_ok(K, V))
-        gdnc_fwd_opt_launch(q.data_ptr<float>(), k.data_ptr<float>(), v.data_ptr<float>(), beta.data_ptr<float>(),
+    if (flashgdn_opt_ok(K, V))
+        flashgdn_fwd_opt_launch(q.data_ptr<float>(), k.data_ptr<float>(), v.data_ptr<float>(), beta.data_ptr<float>(),
                             g.data_ptr<float>(), s0p, o.data_ptr<float>(), sp, nullptr,
                             B, T, H, K, V, (float)scale, at::cuda::getCurrentCUDAStream());
     else
@@ -55,17 +55,17 @@ std::vector<torch::Tensor> recurrent_fwd_train(torch::Tensor q, torch::Tensor k,
                                                c10::optional<torch::Tensor> s0, double scale) {
     CHECK_IN(q); CHECK_IN(k); CHECK_IN(v); CHECK_IN(beta); CHECK_IN(g);
     const int B = q.size(0), T = q.size(1), H = q.size(2), K = q.size(3), V = v.size(3);
-    TORCH_CHECK(K <= 128, "GDNC supporta K fino a 128");
+    TORCH_CHECK(K <= 128, "FlashGDN supporta K fino a 128");
     const float* s0p = nullptr;
     if (s0.has_value() && s0->defined()) { CHECK_IN(*s0); s0p = s0->data_ptr<float>(); }
-    const int nseg = (T + GDNC_CK - 1) / GDNC_CK;
+    const int nseg = (T + FGDN_CK - 1) / FGDN_CK;
     auto o = torch::empty({B, T, H, V}, v.options());
     auto s_out = torch::empty({B, H, K, V}, v.options());
-    const bool opt = gdnc_opt_ok(K, V);
-    auto ckpt = opt ? torch::empty({B * H, nseg, gdnc_slot(K, V)}, v.options())
+    const bool opt = flashgdn_opt_ok(K, V);
+    auto ckpt = opt ? torch::empty({B * H, nseg, flashgdn_slot(K, V)}, v.options())
                     : torch::empty({B * H, nseg, K, V}, v.options());
     if (opt)
-        gdnc_fwd_opt_launch(q.data_ptr<float>(), k.data_ptr<float>(), v.data_ptr<float>(), beta.data_ptr<float>(),
+        flashgdn_fwd_opt_launch(q.data_ptr<float>(), k.data_ptr<float>(), v.data_ptr<float>(), beta.data_ptr<float>(),
                             g.data_ptr<float>(), s0p, o.data_ptr<float>(), s_out.data_ptr<float>(), ckpt.data_ptr<float>(),
                             B, T, H, K, V, (float)scale, at::cuda::getCurrentCUDAStream());
     else
@@ -87,11 +87,11 @@ std::vector<torch::Tensor> recurrent_bwd(torch::Tensor q, torch::Tensor k, torch
     auto dq = torch::zeros_like(q), dk = torch::zeros_like(k), dv = torch::empty_like(v);
     auto dbeta = torch::zeros_like(beta), dg = torch::zeros_like(g);
     auto ds0 = torch::empty({B, H, K, V}, v.options());
-    const bool opt = gdnc_opt_ok(K, V);
-    auto buf = opt ? torch::empty({B * H, GDNC_CK, gdnc_slot(K, V)}, v.options())
-                   : torch::empty({B * H, GDNC_CK, K, V}, v.options());
+    const bool opt = flashgdn_opt_ok(K, V);
+    auto buf = opt ? torch::empty({B * H, FGDN_CK, flashgdn_slot(K, V)}, v.options())
+                   : torch::empty({B * H, FGDN_CK, K, V}, v.options());
     if (opt)
-        gdnc_bwd_opt_launch(q.data_ptr<float>(), k.data_ptr<float>(), v.data_ptr<float>(), beta.data_ptr<float>(),
+        flashgdn_bwd_opt_launch(q.data_ptr<float>(), k.data_ptr<float>(), v.data_ptr<float>(), beta.data_ptr<float>(),
                             g.data_ptr<float>(), ckpt.data_ptr<float>(), dO.data_ptr<float>(), dsp,
                             dq.data_ptr<float>(), dk.data_ptr<float>(), dv.data_ptr<float>(), dbeta.data_ptr<float>(),
                             dg.data_ptr<float>(), ds0.data_ptr<float>(), buf.data_ptr<float>(),
@@ -112,7 +112,7 @@ std::vector<torch::Tensor> statepass_forward(torch::Tensor u, torch::Tensor w, t
                                              torch::Tensor last, c10::optional<torch::Tensor> s0) {
     CHECK_IN(u); CHECK_IN(w); CHECK_IN(kd); CHECK_IN(last);
     const int BH = u.size(0), N = u.size(1), V = u.size(3), K = w.size(3);
-    TORCH_CHECK(u.size(2) == GDNC_C && w.size(2) == GDNC_C, "blocchi da 64 token");
+    TORCH_CHECK(u.size(2) == FGDN_C && w.size(2) == FGDN_C, "blocchi da 64 token");
     TORCH_CHECK(statepass_ok(K, V), "forma a blocchi: K <= 64");
     const float* s0p = nullptr;
     if (s0.has_value() && s0->defined()) { CHECK_IN(*s0); s0p = s0->data_ptr<float>(); }
@@ -165,8 +165,8 @@ static void fused_fwd_impl(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
                            const float* s0p, torch::Tensor& Tm, torch::Tensor& gcs, torch::Tensor& u, torch::Tensor& w,
                            torch::Tensor& kd, torch::Tensor& last, torch::Tensor& attn, torch::Tensor& sst,
                            torch::Tensor& vnew, torch::Tensor& sfin, torch::Tensor& o, int T, int H, int N, int V, float scale) {
-    using TM = gdnc_fz::TMt<TC>;
-    using namespace gdnc_fz;
+    using TM = flashgdn_fz::TMt<TC>;
+    using namespace flashgdn_fz;
     auto st = at::cuda::getCurrentCUDAStream();
     const dim3 grid(N, q.size(0) * H);
     const int BH = q.size(0) * H;
@@ -232,8 +232,8 @@ static void fused_bwd_impl(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
                            torch::Tensor& dw, torch::Tensor& dkd, torch::Tensor& dlast, torch::Tensor& dv, torch::Tensor& dT,
                            torch::Tensor& dbv, torch::Tensor& dk, torch::Tensor& dbeta, torch::Tensor& dg,
                            int T, int H, int N, int V, float scale) {
-    using TM = gdnc_fz::TMt<TC>;
-    using namespace gdnc_fz;
+    using TM = flashgdn_fz::TMt<TC>;
+    using namespace flashgdn_fz;
     auto st = at::cuda::getCurrentCUDAStream();
     const int BH = q.size(0) * H;
     const dim3 grid(N, BH);

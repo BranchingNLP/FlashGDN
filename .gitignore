@@ -5,6 +5,6 @@ build/
 dist/
 *.so
 *.o
-gdnc_test
-gdnc_bwd_test
+flashgdn_test
+flashgdn_bwd_test
 .venv/

@@ -1,8 +1,8 @@
 """
-gdnc_fla.py — usa il modulo GatedDeltaNet di fla così com'è (conv, norm, gate fusi in Triton), ma sostituisce
-SOLO il nucleo chunk_gated_delta_rule con gdnc.gdn_chunk. Basta importarlo prima di creare il modello.
+flashgdn_fla.py — usa il modulo GatedDeltaNet di fla così com'è (conv, norm, gate fusi in Triton), ma sostituisce
+SOLO il nucleo chunk_gated_delta_rule con flashgdn.gdn_chunk. Basta importarlo prima di creare il modello.
 
-  import gdnc_fla      # da qui in poi fla.layers.GatedDeltaNet usa GDNC
+  import flashgdn_fla      # da qui in poi fla.layers.GatedDeltaNet usa FlashGDN
 
 fla 0.6 passa al nucleo i valori GREZZI e fa il resto nel suo kernel; qui si rifà lo stesso in PyTorch:
   use_gate_in_kernel:          g = −e^A_log · softplus(g + dt_bias)
@@ -16,14 +16,14 @@ import torch
 import torch.nn.functional as F
 
 import fla.layers.gated_deltanet as _m
-from gdnc import gdn_chunk
+from flashgdn import gdn_chunk
 
 _orig = _m.chunk_gated_delta_rule
 
 
 def _prep(q, k, v, g, beta, A_log, dt_bias, gate: bool, bsig: bool, neg: bool, l2: bool):
     """quello che fla fa dentro il suo kernel: con torch.compile diventa 1-2 kernel fusi.
-    q, k, v restano nel loro tipo (GDNC legge bf16 direttamente); la normalizzazione si calcola in fp32."""
+    q, k, v restano nel loro tipo (FlashGDN legge bf16 direttamente); la normalizzazione si calcola in fp32."""
     g, beta = g.float(), beta.float()
     if gate:
         g = -A_log.float().exp() * F.softplus(g + (dt_bias.float() if dt_bias is not None else 0.0))
@@ -42,7 +42,7 @@ _prep_c = None
 
 def _prep_fn():
     global _prep_c
-    if os.environ.get("GDNC_COMPILE", "1") == "0":
+    if os.environ.get("FLASHGDN_COMPILE", "1") == "0":
         return _prep
     if _prep_c is None:
         _prep_c = torch.compile(_prep, dynamic=False)
@@ -53,7 +53,7 @@ def chunk_gated_delta_rule(q, k, v, g, beta, scale=None, initial_state=None, out
                            use_qk_l2norm_in_kernel=False, use_beta_sigmoid_in_kernel=False, allow_neg_eigval=False,
                            state_v_first=False, cu_seqlens=None, use_gate_in_kernel=False, A_log=None, dt_bias=None,
                            **kw):
-    if cu_seqlens is not None or kw.get("cp_context") is not None:      # casi che GDNC non copre: fla originale
+    if cu_seqlens is not None or kw.get("cp_context") is not None:      # casi che FlashGDN non copre: fla originale
         return _orig(q, k, v, g, beta, scale=scale, initial_state=initial_state, output_final_state=output_final_state,
                      use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
                      allow_neg_eigval=allow_neg_eigval, state_v_first=state_v_first, cu_seqlens=cu_seqlens,
@@ -69,4 +69,4 @@ def chunk_gated_delta_rule(q, k, v, g, beta, scale=None, initial_state=None, out
 
 
 _m.chunk_gated_delta_rule = chunk_gated_delta_rule
-print("⤷ GDNC al posto del nucleo di fla (chunk_gated_delta_rule)", flush=True)
+print("⤷ FlashGDN al posto del nucleo di fla (chunk_gated_delta_rule)", flush=True)

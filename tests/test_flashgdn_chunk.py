@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-test_gdnc_chunk.py — forma a blocchi: output e gradienti contro il riferimento ricorrente, poi tempi.
+test_flashgdn_chunk.py — forma a blocchi: output e gradienti contro il riferimento ricorrente, poi tempi.
 
   versione FUSA (K = 64, V multiplo di 32): kernel nostri anche per le parti parallele
-  versione PyTorch + kernel di stato: tutti gli altri casi (o GDNC_FUSED=0)
+  versione PyTorch + kernel di stato: tutti gli altri casi (o FLASHGDN_FUSED=0)
 
-  python3 test_gdnc_chunk.py
+  python3 test_flashgdn_chunk.py
 """
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
@@ -16,8 +16,8 @@ import time
 import torch
 import torch.nn.functional as F
 
-import gdnc.chunk as gch
-from gdnc import gdn_chunk, gdn_recurrent
+import flashgdn.chunk as gch
+from flashgdn import gdn_chunk, gdn_recurrent
 
 torch.manual_seed(0)
 dev = "cuda"
@@ -75,10 +75,10 @@ def check(label, cfgs, tol):
 
 fused_cfgs = [(2, 37, 3, 64, 32), (1, 150, 4, 64, 64), (1, 64, 2, 64, 96), (2, 200, 12, 64, 128)]
 ok = True
-os.environ["GDNC_FUSED"] = "0"
+os.environ["FLASHGDN_FUSED"] = "0"
 ok &= check("PyTorch + kernel di stato", [(2, 37, 3, 3, 2), (1, 150, 4, 16, 40), (1, 130, 2, 32, 100),
                                           (2, 200, 12, 64, 128)], 1e-3)
-os.environ["GDNC_FUSED"] = "1"
+os.environ["FLASHGDN_FUSED"] = "1"
 gch.MODE = "fp32"
 ok &= check("FUSA, fp32", fused_cfgs, 1e-3)
 gch.MODE = "tf32"
@@ -133,17 +133,17 @@ def row(name, f, pre=lambda: None):
 
 
 print(f"\n1 strato (4×2048 token, 12 teste)        forward    fwd+bwd")
-def setf(fused, mode): os.environ["GDNC_FUSED"] = fused; gch.MODE = mode
-row("GDNC fusa, bf16", gdn_chunk, lambda: setf("1", "bf16"))
-row("GDNC fusa, TF32", gdn_chunk, lambda: setf("1", "tf32"))
-row("GDNC fusa, fp32", gdn_chunk, lambda: setf("1", "fp32"))
-row("GDNC PyTorch + torch.compile", gdn_chunk, lambda: setf("0", "bf16"))
-row("GDNC ricorrente", gdn_recurrent)
+def setf(fused, mode): os.environ["FLASHGDN_FUSED"] = fused; gch.MODE = mode
+row("FlashGDN fusa, bf16", gdn_chunk, lambda: setf("1", "bf16"))
+row("FlashGDN fusa, TF32", gdn_chunk, lambda: setf("1", "tf32"))
+row("FlashGDN fusa, fp32", gdn_chunk, lambda: setf("1", "fp32"))
+row("FlashGDN PyTorch + torch.compile", gdn_chunk, lambda: setf("0", "bf16"))
+row("FlashGDN ricorrente", gdn_recurrent)
 xf = x
 x = [t.detach().bfloat16().requires_grad_() for t in xf[:3]] + xf[3:]
 dO = dO.bfloat16()
-row("GDNC fusa, bf16, input bf16", gdn_chunk, lambda: setf("1", "bf16"))
-row("GDNC fusa, TF32, input bf16", gdn_chunk, lambda: setf("1", "tf32"))
+row("FlashGDN fusa, bf16, input bf16", gdn_chunk, lambda: setf("1", "bf16"))
+row("FlashGDN fusa, TF32, input bf16", gdn_chunk, lambda: setf("1", "tf32"))
 try:
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
     row("fla (Triton), input bf16", lambda q, k, v, beta, g: chunk_gated_delta_rule(q, k, v, g, beta, scale=64 ** -0.5))
@@ -163,4 +163,4 @@ try:
 except Exception as e:
     print(f"(profiler non disponibile: {e})")
 
-print("✓ forma a blocchi GDNC funziona" if ok else "✗ qualcosa non torna")
+print("✓ forma a blocchi FlashGDN funziona" if ok else "✗ qualcosa non torna")

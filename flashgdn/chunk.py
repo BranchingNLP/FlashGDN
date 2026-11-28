@@ -7,9 +7,9 @@ chunk.py — Gated DeltaNet in forma A BLOCCHI (per il training veloce): PyTorch
     con il suo backward. L'autograd di PyTorch fa il resto.
 
 _prep e _post passano da torch.compile (le decine di piccole operazioni elemento per elemento diventano
-pochi kernel fusi). GDNC_COMPILE=0 per disattivarlo (es. per fare debug).
-Con K = 64 e V multiplo di 32 (Grace) si usa la versione FUSA (gdnc_fused.cuh): anche le parti parallele
-sono kernel nostri, con i tensor core (MODE = "bf16" | "tf32" | "fp32"). GDNC_FUSED=0 per disattivarla.
+pochi kernel fusi). FLASHGDN_COMPILE=0 per disattivarlo (es. per fare debug).
+Con K = 64 e V multiplo di 32 (Grace) si usa la versione FUSA (flashgdn_fused.cuh): anche le parti parallele
+sono kernel nostri, con i tensor core (MODE = "bf16" | "tf32" | "fp32"). FLASHGDN_FUSED=0 per disattivarla.
 Limiti del kernel di stato: K ≤ 64.
 """
 import os
@@ -110,7 +110,7 @@ _compiled = {}
 
 def _fn(name):
     f = {"prep": _prep, "post": _post}[name]
-    if os.environ.get("GDNC_COMPILE", "1") == "0":
+    if os.environ.get("FLASHGDN_COMPILE", "1") == "0":
         return f
     if name not in _compiled:
         try:
@@ -127,7 +127,7 @@ def gdn_chunk(q, k, v, beta, g, scale=None, initial_state=None, output_final_sta
     dtype = v.dtype
     scale = K ** -0.5 if scale is None else float(scale)
 
-    if K == 64 and V % 32 == 0 and os.environ.get("GDNC_FUSED", "1") != "0":
+    if K == 64 and V % 32 == 0 and os.environ.get("FLASHGDN_FUSED", "1") != "0":
         # q, k, v restano nel loro tipo (bf16/fp16 letti direttamente dai kernel, convertiti in memoria condivisa)
         ti = q.dtype if (q.dtype in _TI and k.dtype == q.dtype and v.dtype == q.dtype) else torch.float32
         t = lambda x: x.to(ti).contiguous()

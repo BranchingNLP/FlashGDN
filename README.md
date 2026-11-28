@@ -1,10 +1,10 @@
-# GDNC
+# FlashGDN
 
 **Gated DeltaNet written from scratch** — first in plain C, then in CUDA, packaged as a PyTorch library.
 Built for [Grace](https://huggingface.co/BranchingNLP), BranchingNLP's family of small hybrid language models.
 
 ```python
-from gdnc import gdn_chunk, gdn_recurrent
+from flashgdn import gdn_chunk, gdn_recurrent
 
 # training: chunked form, fused CUDA kernels (forward + backward)
 o, state = gdn_chunk(q, k, v, beta, g, initial_state=None, output_final_state=True)
@@ -38,13 +38,13 @@ v_new = u − w S        o = (q ⊙ e^γ) S + ((q kᵀ) ⊙ L) v_new        S �
 
 | file | what |
 |---|---|
-| `reference/gdnc.c` | recurrent and chunked forms in plain C — they match to 4.5e-8 |
-| `reference/gdnc_bwd.c` | recurrent backward in C, checked with finite differences |
-| `gdnc/gdnc_kernel.cuh` | recurrent inference kernel (one thread per state column, state in registers) |
-| `gdnc/gdnc_opt.cuh` | recurrent training kernels: forward with checkpoints every 64 tokens + backward |
-| `gdnc/gdnc_chunk.cuh` | chunked form: state-passing kernel (forward/backward), `cp.async` pipelined |
-| `gdnc/gdnc_fused.cuh` | chunked form: all intra-chunk work fused (3 kernels forward, 6 backward), TF32 tensor cores |
-| `gdnc/chunk.py` | `gdn_chunk` + a PyTorch fallback for shapes the fused kernels don't cover |
+| `reference/flashgdn.c` | recurrent and chunked forms in plain C — they match to 4.5e-8 |
+| `reference/flashgdn_bwd.c` | recurrent backward in C, checked with finite differences |
+| `flashgdn/flashgdn_kernel.cuh` | recurrent inference kernel (one thread per state column, state in registers) |
+| `flashgdn/flashgdn_opt.cuh` | recurrent training kernels: forward with checkpoints every 64 tokens + backward |
+| `flashgdn/flashgdn_chunk.cuh` | chunked form: state-passing kernel (forward/backward), `cp.async` pipelined |
+| `flashgdn/flashgdn_fused.cuh` | chunked form: all intra-chunk work fused (3 kernels forward, 6 backward), TF32 tensor cores |
+| `flashgdn/chunk.py` | `gdn_chunk` + a PyTorch fallback for shapes the fused kernels don't cover |
 | `tests/` | correctness against a naive PyTorch reference + benchmarks |
 
 The backward of the fused chunked form (through the triangular inverse, the decays and the state pass)
@@ -56,14 +56,14 @@ One GDN layer of Grace (batch 4 × 2048 tokens, 12 heads, K = 64, V = 128), forw
 
 | implementation | inputs | forward | forward + backward |
 |---|---|---:|---:|
-| **GDNC fused, `MODE="bf16"`** | bf16 | 1.4 ms | **4.8 ms** |
+| **FlashGDN fused, `MODE="bf16"`** | bf16 | 1.4 ms | **4.8 ms** |
 | fla `chunk_gated_delta_rule` (Triton) | bf16 | 1.0 ms | 3.6 ms |
-| GDNC fused, `MODE="bf16"` | fp32 | 1.6 ms | 5.5 ms |
-| GDNC fused, `MODE="tf32"` | fp32 | 2.0 ms | 8.2 ms |
+| FlashGDN fused, `MODE="bf16"` | fp32 | 1.6 ms | 5.5 ms |
+| FlashGDN fused, `MODE="tf32"` | fp32 | 2.0 ms | 8.2 ms |
 | fla `chunk_gated_delta_rule` (Triton) | fp32 | 2.2 ms | 8.9 ms |
-| GDNC fused, `MODE="fp32"` (exact) | fp32 | 2.8 ms | 10.6 ms |
-| GDNC chunked, PyTorch + `torch.compile` + state kernel | fp32 | 4.5 ms | 13.4 ms |
-| GDNC recurrent | fp32 | 2.6 ms | 44.9 ms |
+| FlashGDN fused, `MODE="fp32"` (exact) | fp32 | 2.8 ms | 10.6 ms |
+| FlashGDN chunked, PyTorch + `torch.compile` + state kernel | fp32 | 4.5 ms | 13.4 ms |
+| FlashGDN recurrent | fp32 | 2.6 ms | 44.9 ms |
 
 Recurrent decoding: 8.7 µs per token per layer.
 
@@ -75,23 +75,23 @@ bf16 tensor cores via hand-written `mma.sync` fragments → register accumulator
 
 ```bash
 pip install -e .            # or just put the repo on PYTHONPATH
-python3 tests/test_gdnc_chunk.py
-python3 tests/test_gdnc_bwd.py
-python3 tests/test_gdnc.py
+python3 tests/test_flashgdn_chunk.py
+python3 tests/test_flashgdn_bwd.py
+python3 tests/test_flashgdn.py
 ```
 
 The CUDA code is compiled on first import with `torch.utils.cpp_extension` (needs `nvcc` and `ninja`)
 and cached afterwards.
 
 Options:
-- `gdnc.chunk.MODE` — what the fused kernels multiply with:
+- `flashgdn.chunk.MODE` — what the fused kernels multiply with:
   `"bf16"` (default) bf16 tensor cores via `mma.sync`, like fla; `"tf32"` TF32 tensor cores via `wmma`;
   `"fp32"` no tensor cores and fp32 intermediates (slow, exact to ~1e-7, for checking).
   With `"bf16"`/`"tf32"` the large intermediates (u, w, T, attn, per-chunk states) are stored in bf16;
   all accumulation inside the kernels, and the recurrent state, stay in fp32.
 - Inputs `q, k, v` can be fp32, bf16 or fp16: the kernels read them directly and `o, dq, dk, dv` come back in the same dtype.
-- `GDNC_FUSED=0` — use the PyTorch + state-kernel path instead of the fused kernels
-- `GDNC_COMPILE=0` — disable `torch.compile` on that path
+- `FLASHGDN_FUSED=0` — use the PyTorch + state-kernel path instead of the fused kernels
+- `FLASHGDN_COMPILE=0` — disable `torch.compile` on that path
 
 ## Limits
 

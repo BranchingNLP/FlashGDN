@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-test_gdnc.py — controlla che il kernel CUDA di GDNC dia gli stessi risultati di un riferimento in PyTorch,
+test_flashgdn.py — controlla che il kernel CUDA di FlashGDN dia gli stessi risultati di un riferimento in PyTorch,
 poi misura la velocità di un passo di generazione con le dimensioni di Grace.
 
-  python3 test_gdnc.py
+  python3 test_flashgdn.py
 """
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
@@ -13,14 +13,14 @@ import time
 import torch
 import torch.nn.functional as F
 
-from gdnc import gdn_recurrent
+from flashgdn import gdn_recurrent
 
 torch.manual_seed(0)
 dev = "cuda"
 
 
 def reference(q, k, v, beta, g, scale, s0=None):
-    """Stessa regola di gdnc.c, scritta con PyTorch (lenta ma ovviamente giusta)."""
+    """Stessa regola di flashgdn.c, scritta con PyTorch (lenta ma ovviamente giusta)."""
     B, T, H, K = q.shape
     V = v.shape[-1]
     S = torch.zeros(B, H, K, V, device=q.device) if s0 is None else s0.clone()
@@ -77,4 +77,4 @@ for _ in range(n):
     _, st = gdn_recurrent(q, k, v, beta, g, initial_state=st, output_final_state=True)
 torch.cuda.synchronize()
 print(f"\npasso di generazione (1 strato, 12 teste): {(time.time() - t0) / n * 1e6:.1f} µs")
-print("✓ GDNC CUDA funziona" if ok else "✗ qualcosa non torna")
+print("✓ FlashGDN CUDA funziona" if ok else "✗ qualcosa non torna")

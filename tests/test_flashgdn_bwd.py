@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-test_gdnc_bwd.py — i gradienti del kernel CUDA devono coincidere con quelli dell'autograd di PyTorch
+test_flashgdn_bwd.py — i gradienti del kernel CUDA devono coincidere con quelli dell'autograd di PyTorch
 sul riferimento ricorrente; poi misura forward+backward con le dimensioni di uno strato di Grace.
 
-  python3 test_gdnc_bwd.py
+  python3 test_flashgdn_bwd.py
 """
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
@@ -13,7 +13,7 @@ import time
 import torch
 import torch.nn.functional as F
 
-from gdnc import gdn_recurrent
+from flashgdn import gdn_recurrent
 
 torch.manual_seed(0)
 dev = "cuda"
@@ -88,4 +88,4 @@ try:                                                                    # confro
     print(f"stessa cosa con fla (forma a blocchi, Triton):    {(time.time() - t0) / 5 * 1000:.1f} ms")
 except Exception as e:
     print(f"(fla non disponibile per il confronto: {type(e).__name__})")
-print("✓ backward GDNC CUDA funziona" if ok else "✗ qualcosa non torna")
+print("✓ backward FlashGDN CUDA funziona" if ok else "✗ qualcosa non torna")

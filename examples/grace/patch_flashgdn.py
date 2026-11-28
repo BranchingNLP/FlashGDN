@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-patch_gdnc.py — fa usare GDNC (forma a blocchi fusa, CUDA) a gdn_torch.py di Grace, con un interruttore:
+patch_flashgdn.py — fa usare FlashGDN (forma a blocchi fusa, CUDA) a gdn_torch.py di Grace, con un interruttore:
 
-  GDN_IMPL=gdnc   → gdnc.gdn_chunk (se la GPU c'è e gdnc si importa)
+  GDN_IMPL=flashgdn   → flashgdn.gdn_chunk (se la GPU c'è e flashgdn si importa)
   altrimenti      → chunk_gated_delta_rule_torch come prima (TPU, CPU, ecc.)
 
-  python3 patch_gdnc.py /mnt/storage/Grace-TPU/gdn_torch.py [altri gdn_torch.py ...]
+  python3 patch_flashgdn.py /mnt/storage/Grace-TPU/gdn_torch.py [altri gdn_torch.py ...]
 """
 import sys
 
@@ -13,8 +13,8 @@ OLD = '''def chunk_gated_delta_rule_torch(q, k, v, g, beta, scale=None, chunk_si
     with torch.autocast(device_type=q.device.type, enabled=False):          # tutto in float32, anche sotto bf16
 '''
 NEW = '''def chunk_gated_delta_rule_torch(q, k, v, g, beta, scale=None, chunk_size=64):
-    if q.is_cuda and os.environ.get("GDN_IMPL", "torch") == "gdnc":          # GDNC: kernel CUDA nostri
-        from gdnc import gdn_chunk
+    if q.is_cuda and os.environ.get("GDN_IMPL", "torch") == "flashgdn":          # FlashGDN: kernel CUDA nostri
+        from flashgdn import gdn_chunk
         with torch.autocast(device_type="cuda", enabled=False):
             f = lambda x: x.float()
             return gdn_chunk(f(q), f(k), f(v), f(beta), f(g), scale=scale)[0]   # float32, come la versione torch
@@ -31,4 +31,4 @@ for p in sys.argv[1:]:
     if "\nimport os" not in s:
         s = "import os\n" + s
     open(p, "w").write(s)
-    print(f"{p}: ✓ patchato (GDN_IMPL=gdnc per usare GDNC)")
+    print(f"{p}: ✓ patchato (GDN_IMPL=flashgdn per usare FlashGDN)")

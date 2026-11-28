@@ -1,5 +1,5 @@
-// gdnc_opt.cuh — versione OTTIMIZZATA dei kernel ricorrenti (inferenza, forward di training, backward).
-// La matematica è identica a gdnc_kernel.cuh / gdnc_bwd_kernel.cuh (che restano come versione "da studiare").
+// flashgdn_opt.cuh — versione OTTIMIZZATA dei kernel ricorrenti (inferenza, forward di training, backward).
+// La matematica è identica a flashgdn_kernel.cuh / flashgdn_bwd_kernel.cuh (che restano come versione "da studiare").
 //
 // Cosa cambia per andare più veloci:
 //
@@ -24,8 +24,8 @@
 #pragma once
 #include <cuda_runtime.h>
 
-#define GDNC_P 4
-#define GDNC_CK 64
+#define FGDN_P 4
+#define FGDN_CK 64
 
 __device__ __forceinline__ float sum_sub(float x) {             // somma tra i 4 thread della stessa colonna
     x += __shfl_xor_sync(0xffffffffu, x, 1);
@@ -39,10 +39,10 @@ __device__ __forceinline__ float sum_cols(float x) {            // somma tra le 
     return x;
 }
 
-inline int gdnc_kmax(int K) { return K <= 16 ? 16 : K <= 32 ? 32 : K <= 64 ? 64 : 128; }
-inline int gdnc_cols(int V) { return (V + 7) / 8 * 8; }          // colonne arrotondate: warp interi
+inline int flashgdn_kmax(int K) { return K <= 16 ? 16 : K <= 32 ? 32 : K <= 64 ? 64 : 128; }
+inline int flashgdn_cols(int V) { return (V + 7) / 8 * 8; }          // colonne arrotondate: warp interi
 // numeri per "slot" (uno stato completo di una testa) nel layout privato
-inline int gdnc_slot(int K, int V) { return gdnc_kmax(K) * gdnc_cols(V); }
+inline int flashgdn_slot(int K, int V) { return flashgdn_kmax(K) * flashgdn_cols(V); }
 
 // Quanti token si caricano insieme in memoria condivisa: q e k di TB token occupano 2·TB·KM·4 byte = 32 KB.
 template <int KM> struct Tb { static constexpr int v = (4096 / KM) < 64 ? (4096 / KM) : 64; };
@@ -78,10 +78,10 @@ __global__ void __launch_bounds__(512) gdn_fwd_opt(
     float* __restrict__ o, float* __restrict__ s_out, float* __restrict__ ckpt,
     int T, int H, int K, int V, int NSEG, float scale)
 {
-    constexpr int KM = R * GDNC_P, TB = Tb<KM>::v;
+    constexpr int KM = R * FGDN_P, TB = Tb<KM>::v;
     const int bh = blockIdx.x, b = bh / H, h = bh % H;
     const int tid = threadIdx.x, NT = blockDim.x;
-    const int sub = tid % GDNC_P, j = tid / GDNC_P;
+    const int sub = tid % FGDN_P, j = tid / FGDN_P;
     const bool active = j < V;
     __shared__ float qs[TB * KM], ks[TB * KM], gs[TB], bs[TB];
 
@@ -101,8 +101,8 @@ __global__ void __launch_bounds__(512) gdn_fwd_opt(
         for (int tt = 0; tt < n; tt++) {
             const int t = c0 + tt;
             const size_t row = (size_t)(b * T + t) * H + h;
-            if (ckpt != nullptr && t % GDNC_CK == 0) {
-                float* c = ckpt + ((size_t)bh * NSEG + t / GDNC_CK) * R * NT;
+            if (ckpt != nullptr && t % FGDN_CK == 0) {
+                float* c = ckpt + ((size_t)bh * NSEG + t / FGDN_CK) * R * NT;
 #pragma unroll
                 for (int r = 0; r < R; r++) c[r * NT + tid] = s[r];
             }
@@ -145,14 +145,14 @@ __global__ void __launch_bounds__(512) gdn_bwd_opt(
     float* __restrict__ dbeta, float* __restrict__ dg, float* __restrict__ ds0,
     float* __restrict__ buf, int T, int H, int K, int V, int NSEG, float scale)
 {
-    constexpr int KM = R * GDNC_P, TB = Tb<KM>::v;
+    constexpr int KM = R * FGDN_P, TB = Tb<KM>::v;
     const int bh = blockIdx.x, b = bh / H, h = bh % H;
     const int tid = threadIdx.x, NT = blockDim.x, lane = tid & 31;
-    const int sub = tid % GDNC_P, j = tid / GDNC_P;
+    const int sub = tid % FGDN_P, j = tid / FGDN_P;
     const bool active = j < V;
     __shared__ float qs[TB * KM], ks[TB * KM], gs[TB], bs[TB];
     __shared__ float red_dq[2][KM], red_dk[2][KM], red_s[2][2];
-    float* mybuf = buf + (size_t)bh * GDNC_CK * R * NT;
+    float* mybuf = buf + (size_t)bh * FGDN_CK * R * NT;
 
     for (int i = tid; i < 2 * KM; i += NT) { (&red_dq[0][0])[i] = 0.0f; (&red_dk[0][0])[i] = 0.0f; }
     if (tid < 4) (&red_s[0][0])[tid] = 0.0f;
@@ -165,7 +165,7 @@ __global__ void __launch_bounds__(512) gdn_bwd_opt(
     }
 
     for (int seg = NSEG - 1; seg >= 0; seg--) {
-        const int t0 = seg * GDNC_CK, t1 = min(T, t0 + GDNC_CK);
+        const int t0 = seg * FGDN_CK, t1 = min(T, t0 + FGDN_CK);
 
         // 1) ricalcolo degli stati del blocco di token dal checkpoint (avanti, senza sincronizzazioni per token)
         const float* c = ckpt + ((size_t)bh * NSEG + seg) * R * NT;
@@ -225,7 +225,7 @@ __global__ void __launch_bounds__(512) gdn_bwd_opt(
                     const int i = sub * R + r;
                     ds[r] += scale * qt[i] * dOj;
                     const float x = sum_cols(scale * (alpha * sp[r] + kt[i] * e) * dOj);
-                    if (lane < GDNC_P && x != 0.0f) atomicAdd(&red_dq[par][i], x);
+                    if (lane < FGDN_P && x != 0.0f) atomicAdd(&red_dq[par][i], x);
                     de += ds[r] * kt[i];
                 }
                 de = sum_sub(de);
@@ -239,7 +239,7 @@ __global__ void __launch_bounds__(512) gdn_bwd_opt(
                     const int i = sub * R + r;
                     const float dA = ds[r] + kt[i] * dp;
                     const float x = sum_cols(ds[r] * e + alpha * sp[r] * dp);
-                    if (lane < GDNC_P && x != 0.0f) atomicAdd(&red_dk[par][i], x);
+                    if (lane < FGDN_P && x != 0.0f) atomicAdd(&red_dk[par][i], x);
                     dgp += dA * sp[r];
                     ds[r] = alpha * dA;
                 }
@@ -272,7 +272,7 @@ __global__ void __launch_bounds__(512) gdn_bwd_opt(
 }
 
 // ── lanci ────────────────────────────────────────────────────────────────────────────────────────
-#define GDNC_DISPATCH_R(K, ...)                                         \
+#define FGDN_DISPATCH_R(K, ...)                                         \
     if ((K) <= 16)       { constexpr int RR = 4;  __VA_ARGS__; }        \
     else if ((K) <= 32)  { constexpr int RR = 8;  __VA_ARGS__; }        \
     else if ((K) <= 64)  { constexpr int RR = 16; __VA_ARGS__; }        \
@@ -281,25 +281,25 @@ __global__ void __launch_bounds__(512) gdn_bwd_opt(
 
 // fino a V = 128 (4 × 128 = 512 thread): così ogni thread può usare fino a 128 registri senza "traboccare"
 // in memoria lenta. Per V più grandi l'estensione usa i kernel semplici.
-inline bool gdnc_opt_ok(int K, int V) { return K <= 128 && V <= 128; }
+inline bool flashgdn_opt_ok(int K, int V) { return K <= 128 && V <= 128; }
 
-inline bool gdnc_fwd_opt_launch(const float* q, const float* k, const float* v, const float* beta, const float* g,
+inline bool flashgdn_fwd_opt_launch(const float* q, const float* k, const float* v, const float* beta, const float* g,
                                 const float* s0, float* o, float* s_out, float* ckpt,
                                 int B, int T, int H, int K, int V, float scale, cudaStream_t st) {
-    if (!gdnc_opt_ok(K, V)) return false;
-    const int nt = gdnc_cols(V) * GDNC_P, nseg = (T + GDNC_CK - 1) / GDNC_CK;
-    GDNC_DISPATCH_R(K, gdn_fwd_opt<RR><<<B * H, nt, 0, st>>>(q, k, v, beta, g, s0, o, s_out, ckpt,
+    if (!flashgdn_opt_ok(K, V)) return false;
+    const int nt = flashgdn_cols(V) * FGDN_P, nseg = (T + FGDN_CK - 1) / FGDN_CK;
+    FGDN_DISPATCH_R(K, gdn_fwd_opt<RR><<<B * H, nt, 0, st>>>(q, k, v, beta, g, s0, o, s_out, ckpt,
                                                                T, H, K, V, nseg, scale))
     return true;
 }
 
-inline bool gdnc_bwd_opt_launch(const float* q, const float* k, const float* v, const float* beta, const float* g,
+inline bool flashgdn_bwd_opt_launch(const float* q, const float* k, const float* v, const float* beta, const float* g,
                                 const float* ckpt, const float* dO, const float* ds_out,
                                 float* dq, float* dk, float* dv, float* dbeta, float* dg, float* ds0, float* buf,
                                 int B, int T, int H, int K, int V, float scale, cudaStream_t st) {
-    if (!gdnc_opt_ok(K, V)) return false;
-    const int nt = gdnc_cols(V) * GDNC_P, nseg = (T + GDNC_CK - 1) / GDNC_CK;
-    GDNC_DISPATCH_R(K, gdn_bwd_opt<RR><<<B * H, nt, 0, st>>>(q, k, v, beta, g, ckpt, dO, ds_out,
+    if (!flashgdn_opt_ok(K, V)) return false;
+    const int nt = flashgdn_cols(V) * FGDN_P, nseg = (T + FGDN_CK - 1) / FGDN_CK;
+    FGDN_DISPATCH_R(K, gdn_bwd_opt<RR><<<B * H, nt, 0, st>>>(q, k, v, beta, g, ckpt, dO, ds_out,
                                                                dq, dk, dv, dbeta, dg, ds0, buf,
                                                                T, H, K, V, nseg, scale))
     return true;

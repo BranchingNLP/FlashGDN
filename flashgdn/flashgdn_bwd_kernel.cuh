@@ -1,6 +1,6 @@
-// gdnc_bwd_kernel.cuh — training: forward con checkpoint dello stato + backward della forma ricorrente.
+// flashgdn_bwd_kernel.cuh — training: forward con checkpoint dello stato + backward della forma ricorrente.
 //
-// È gdnc_bwd.c in CUDA. Stessa organizzazione del forward: un blocco per (batch, testa), un thread per
+// È flashgdn_bwd.c in CUDA. Stessa organizzazione del forward: un blocco per (batch, testa), un thread per
 // colonna j dello stato. Due problemi in più rispetto al forward:
 //
 // 1. Il backward ha bisogno dello stato PRIMA di ogni token, ma salvarli tutti costerebbe troppa memoria
@@ -15,7 +15,7 @@
 #pragma once
 #include <cuda_runtime.h>
 
-#define GDNC_CK 64                                   // ogni quanti token si salva lo stato
+#define FGDN_CK 64                                   // ogni quanti token si salva lo stato
 
 __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
@@ -49,8 +49,8 @@ __global__ void gdn_fwd_ckpt_kernel(
 
     for (int t = 0; t < T; t++) {
         const size_t row = (size_t)(b * T + t) * H + h;
-        if (t % GDNC_CK == 0 && active) {
-            float* c = ckpt + ((size_t)bh * NSEG + t / GDNC_CK) * K * V;
+        if (t % FGDN_CK == 0 && active) {
+            float* c = ckpt + ((size_t)bh * NSEG + t / FGDN_CK) * K * V;
 #pragma unroll
             for (int i = 0; i < KMAX; i++) if (i < K) c[i * V + j] = s[i];
         }
@@ -91,7 +91,7 @@ __global__ void gdn_bwd_kernel(
     const int j = blockIdx.y * blockDim.x + threadIdx.x;
     const bool active = j < V;
     __shared__ float qs[KMAX], ks[KMAX];
-    float* mybuf = buf + (size_t)bh * GDNC_CK * K * V;
+    float* mybuf = buf + (size_t)bh * FGDN_CK * K * V;
 
     float ds[KMAX];                                  // dS[:, j]: quanto la loss dipende dalla memoria
 #pragma unroll
@@ -101,7 +101,7 @@ __global__ void gdn_bwd_kernel(
     float sp[KMAX];                                  // stato prima del token corrente (colonna j)
 
     for (int seg = NSEG - 1; seg >= 0; seg--) {
-        const int t0 = seg * GDNC_CK, t1 = min(T, t0 + GDNC_CK);
+        const int t0 = seg * FGDN_CK, t1 = min(T, t0 + FGDN_CK);
 
         // 1) ricalcolo degli stati del blocco di token, partendo dal checkpoint
         const float* c = ckpt + ((size_t)bh * NSEG + seg) * K * V;
@@ -188,9 +188,9 @@ __global__ void gdn_bwd_kernel(
     }
 }
 
-inline int gdnc_threads(int V) { return V >= 128 ? 128 : ((V + 31) / 32) * 32; }
+inline int flashgdn_threads(int V) { return V >= 128 ? 128 : ((V + 31) / 32) * 32; }
 
-#define GDNC_DISPATCH(K, ...)                                  \
+#define FGDN_DISPATCH(K, ...)                                  \
     if ((K) <= 16)       { constexpr int KM = 16;  __VA_ARGS__; } \
     else if ((K) <= 32)  { constexpr int KM = 32;  __VA_ARGS__; } \
     else if ((K) <= 64)  { constexpr int KM = 64;  __VA_ARGS__; } \
@@ -200,9 +200,9 @@ inline int gdnc_threads(int V) { return V >= 128 ? 128 : ((V + 31) / 32) * 32; }
 inline bool gdn_fwd_ckpt_launch(const float* q, const float* k, const float* v, const float* beta, const float* g,
                                 const float* s0, float* o, float* s_out, float* ckpt,
                                 int B, int T, int H, int K, int V, float scale, cudaStream_t st) {
-    const int th = gdnc_threads(V), nseg = (T + GDNC_CK - 1) / GDNC_CK;
+    const int th = flashgdn_threads(V), nseg = (T + FGDN_CK - 1) / FGDN_CK;
     const dim3 grid(B * H, (V + th - 1) / th);
-    GDNC_DISPATCH(K, gdn_fwd_ckpt_kernel<KM><<<grid, th, 0, st>>>(q, k, v, beta, g, s0, o, s_out, ckpt,
+    FGDN_DISPATCH(K, gdn_fwd_ckpt_kernel<KM><<<grid, th, 0, st>>>(q, k, v, beta, g, s0, o, s_out, ckpt,
                                                                    T, H, K, V, nseg, scale))
     return true;
 }
@@ -211,9 +211,9 @@ inline bool gdn_bwd_launch(const float* q, const float* k, const float* v, const
                            const float* ckpt, const float* dO, const float* ds_out,
                            float* dq, float* dk, float* dv, float* dbeta, float* dg, float* ds0, float* buf,
                            int B, int T, int H, int K, int V, float scale, cudaStream_t st) {
-    const int th = gdnc_threads(V), nseg = (T + GDNC_CK - 1) / GDNC_CK;
+    const int th = flashgdn_threads(V), nseg = (T + FGDN_CK - 1) / FGDN_CK;
     const dim3 grid(B * H, (V + th - 1) / th);
-    GDNC_DISPATCH(K, gdn_bwd_kernel<KM><<<grid, th, 0, st>>>(q, k, v, beta, g, ckpt, dO, ds_out,
+    FGDN_DISPATCH(K, gdn_bwd_kernel<KM><<<grid, th, 0, st>>>(q, k, v, beta, g, ckpt, dO, ds_out,
                                                               dq, dk, dv, dbeta, dg, ds0, buf,
                                                               T, H, K, V, nseg, scale))
     return true;

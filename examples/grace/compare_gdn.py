@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 compare_gdn.py — uno strato GDN di Grace (d=1024, 12 teste, K=64, V=128), stessi pesi e stesso input:
-gdn_torch vs GDNC. Confronta output e gradienti di TUTTI i parametri dello strato, poi i tempi fwd+bwd in bf16.
+gdn_torch vs FlashGDN. Confronta output e gradienti di TUTTI i parametri dello strato, poi i tempi fwd+bwd in bf16.
 
   cd /mnt/storage/Grace-TPU && python3 compare_gdn.py
 """
@@ -30,7 +30,7 @@ def run(impl, x):
 
 
 y_t, gx_t, gp_t = run("torch", x)
-y_c, gx_c, gp_c = run("gdnc", x)
+y_c, gx_c, gp_c = run("flashgdn", x)
 rel = lambda a, b: ((a - b).abs().max() / (b.abs().max() + 1e-12)).item()
 print(f"output       {rel(y_c, y_t):.1e}")
 print(f"grad input   {rel(gx_c, gx_t):.1e}")
@@ -38,7 +38,7 @@ worst = 0.0
 for n in gp_t:
     e = rel(gp_c[n], gp_t[n]); worst = max(worst, e)
     print(f"grad {n:22s} {e:.1e}")
-print("✓ GDNC dà gli stessi risultati di gdn_torch" if worst < 5e-2 and rel(y_c, y_t) < 5e-2 else "✗ differenze troppo grandi")
+print("✓ FlashGDN dà gli stessi risultati di gdn_torch" if worst < 5e-2 and rel(y_c, y_t) < 5e-2 else "✗ differenze troppo grandi")
 
 
 def bench(impl, n=10):
@@ -50,5 +50,5 @@ def bench(impl, n=10):
 
 
 print(f"\nstrato GDN completo (proiezioni + conv + norm), {B}×{T} token, bf16, fwd+bwd:")
-for impl in ["torch", "gdnc"]:
+for impl in ["torch", "flashgdn"]:
     print(f"  {impl:6s} {bench(impl):7.1f} ms")
