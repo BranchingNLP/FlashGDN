@@ -68,18 +68,26 @@ is derived by hand; every kernel's math was first checked against autograd in fl
 
 ## Speed
 
-One GDN layer of Grace (batch 4 × 2048 tokens, 12 heads, K = 64, V = 128), forward + backward, RTX 3070:
+One GDN layer of Grace (batch 4 × 2048 tokens, 12 heads, K = 64, V = 128), RTX 3070:
 
 | implementation | inputs | forward | forward + backward |
 |---|---|---:|---:|
-| **FlashGDN fused, `MODE="bf16"`** | bf16 | 1.4 ms | **4.8 ms** |
+| **FlashGDN fused, `MODE="bf16"`** | bf16 | 1.1 ms | **3.5 ms** |
 | fla `chunk_gated_delta_rule` (Triton) | bf16 | 1.0 ms | 3.6 ms |
-| FlashGDN fused, `MODE="bf16"` | fp32 | 1.6 ms | 5.5 ms |
-| FlashGDN fused, `MODE="tf32"` | fp32 | 2.0 ms | 8.2 ms |
+| FlashGDN fused, `MODE="bf16"` | fp32 | 1.4 ms | 4.4 ms |
+| FlashGDN fused, `MODE="tf32"` | bf16 | 1.8 ms | 7.6 ms |
+| FlashGDN fused, `MODE="tf32"` | fp32 | 2.0 ms | 8.6 ms |
 | fla `chunk_gated_delta_rule` (Triton) | fp32 | 2.2 ms | 8.9 ms |
-| FlashGDN fused, `MODE="fp32"` (exact) | fp32 | 2.8 ms | 10.6 ms |
-| FlashGDN chunked, PyTorch + `torch.compile` + state kernel | fp32 | 4.5 ms | 13.4 ms |
-| FlashGDN recurrent | fp32 | 2.6 ms | 44.9 ms |
+| FlashGDN fused, `MODE="fp32"` (exact) | fp32 | 2.9 ms | 10.7 ms |
+| FlashGDN chunked, PyTorch + `torch.compile` + state kernel | fp32 | 4.6 ms | 13.4 ms |
+| FlashGDN recurrent | fp32 | 2.6 ms | 45.2 ms |
+
+Tesla T4 (Colab free tier, sm_75, fp16 inputs; FlashGDN runs in exact fp32 mode on Turing):
+
+| implementation | forward | forward + backward |
+|---|---:|---:|
+| **FlashGDN** | 17.7 ms | **32.0 ms** |
+| fla (Triton) | 30.4 ms | 74.0 ms |
 
 Recurrent decoding: 8.7 µs per token per layer.
 

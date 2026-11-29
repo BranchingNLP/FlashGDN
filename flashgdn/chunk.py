@@ -23,6 +23,11 @@ MODE = "bf16"        # kernel fusi: "bf16" tensor core bf16 (come fla) | "tf32" 
 _MODES = {"fp32": 0, "tf32": 1, "bf16": 2}
 
 
+
+def _al(x):
+    """I kernel leggono 16 byte alla volta: serve un indirizzo allineato (una vista con offset si copia)."""
+    return x if x.data_ptr() % 16 == 0 else x.clone()
+
 class _StatePass(torch.autograd.Function):
     @staticmethod
     def forward(ctx, u, w, kd, last, s0):
@@ -62,7 +67,7 @@ class _Fused(torch.autograd.Function):
         from . import _load
         saved = ctx.saved_tensors
         f = lambda x: None if x is None else x.float().contiguous()
-        dO = torch.zeros_like(saved[2]) if dO is None else dO.to(saved[0].dtype).contiguous()
+        dO = torch.zeros_like(saved[2]) if dO is None else _al(dO.to(saved[0].dtype).contiguous())
         dq, dk, dv, db, dg, ds0 = _load().fused_backward(*saved, dO, f(dsfin), ctx.scale, ctx.mode)
         return dq, dk, dv, db, dg, (ds0 if ctx.has_s0 else None), None, None
 
@@ -130,7 +135,7 @@ def gdn_chunk(q, k, v, beta, g, scale=None, initial_state=None, output_final_sta
     if K == 64 and V % 32 == 0 and os.environ.get("FLASHGDN_FUSED", "1") != "0":
         # q, k, v restano nel loro tipo (bf16/fp16 letti direttamente dai kernel, convertiti in memoria condivisa)
         ti = q.dtype if (q.dtype in _TI and k.dtype == q.dtype and v.dtype == q.dtype) else torch.float32
-        t = lambda x: x.to(ti).contiguous()
+        t = lambda x: _al(x.to(ti).contiguous())
         f = lambda x: x.float().contiguous()
         s0 = None if initial_state is None else f(initial_state)
         mode = _MODES[MODE] if torch.cuda.get_device_capability(q.device)[0] >= 8 else 0   # tensor core solo da sm_80

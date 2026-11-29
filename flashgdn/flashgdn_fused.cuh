@@ -9,6 +9,7 @@
 //
 // FORWARD:  F1 prep_fwd → statepass (flashgdn_chunk.cuh) → F2 out_fwd
 // BACKWARD: B1a out_bwd_a, B1b out_bwd_b → statepass bwd → B2a1 prep_bwd_a, B2a2 prep_bwd_v → B2b prep_bwd_b
+//           in modalità bf16: out_bwd_ab (B1 fuso) → statepass_tc bwd → prep_bwd3 (B2 fuso): 3 kernel invece di 6
 // Le formule sono verificate in doppia precisione contro l'autograd (errore 1e-15).
 //
 // Moltiplicazioni tra matrici: in memoria condivisa, con i tensor core in TF32 (TC = true, come fla)
@@ -943,22 +944,58 @@ __global__ void __launch_bounds__(FZ_NT) prep_bwd_b2(const TI* __restrict__ k, c
 constexpr int LB = 72, TILEB = FZ_C * LB;
 using bf16_t = __nv_bfloat16;
 
-// [B,T,H,D] → tile bf16 [64][ncols] (·mul; 0 oltre T e oltre la colonna lim)
+// 8 valori consecutivi (indirizzo allineato a 16 byte) → float
+__device__ __forceinline__ void ld8(const float* p, float (&f)[8]) {
+    const float4 a = *reinterpret_cast<const float4*>(p), b = *reinterpret_cast<const float4*>(p + 4);
+    f[0] = a.x; f[1] = a.y; f[2] = a.z; f[3] = a.w; f[4] = b.x; f[5] = b.y; f[6] = b.z; f[7] = b.w;
+}
+__device__ __forceinline__ void ld8(const __nv_bfloat16* p, float (&f)[8]) {
+    const int4 r = *reinterpret_cast<const int4*>(p);
+    const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&r);
+#pragma unroll
+    for (int i = 0; i < 4; i++) { const float2 x = __bfloat1622float2(h[i]); f[2 * i] = x.x; f[2 * i + 1] = x.y; }
+}
+__device__ __forceinline__ void ld8(const __half* p, float (&f)[8]) {
+    const int4 r = *reinterpret_cast<const int4*>(p);
+    const __half2* h = reinterpret_cast<const __half2*>(&r);
+#pragma unroll
+    for (int i = 0; i < 4; i++) { const float2 x = __half22float2(h[i]); f[2 * i] = x.x; f[2 * i + 1] = x.y; }
+}
+// due valori consecutivi (indirizzo allineato a 2 elementi) nel tipo T
+__device__ __forceinline__ void st2(float* p, float a, float b) { *reinterpret_cast<float2*>(p) = make_float2(a, b); }
+__device__ __forceinline__ void st2(__nv_bfloat16* p, float a, float b) {
+    *reinterpret_cast<__nv_bfloat162*>(p) = __floats2bfloat162_rn(a, b);
+}
+__device__ __forceinline__ void st2(__half* p, float a, float b) { *reinterpret_cast<__half2*>(p) = __floats2half2_rn(a, b); }
+
+// [B,T,H,D] → tile bf16 [64][ncols] (·mul; 0 oltre T e oltre la colonna lim). 8 elementi per lettura:
+// ncols, col0, D, lim multipli di 8 e ld pari a un multiplo di 8 (16 byte).
 template <class TI>
 __device__ __forceinline__ void ldb_orig(bf16_t* dst, const TI* src, int D, const Geo& g, int col0, int ncols,
-                                         float mul = 1.0f, int lim = 1 << 30) {
-    for (int idx = threadIdx.x; idx < FZ_C * ncols; idx += FZ_NT) {
-        const int c = idx / ncols, j = idx % ncols;
-        dst[c * LB + j] = __float2bfloat16((g.valid(c) && col0 + j < lim) ? ldv(src[g.row(c) * D + col0 + j]) * mul : 0.0f);
+                                         float mul = 1.0f, int lim = 1 << 30, int ld = LB) {
+    const int nv = ncols >> 3;
+    for (int idx = threadIdx.x; idx < FZ_C * nv; idx += FZ_NT) {
+        const int c = idx / nv, j = (idx % nv) << 3;
+        int4 o = make_int4(0, 0, 0, 0);
+        if (g.valid(c) && col0 + j < lim) {
+            float f[8];
+            ld8(src + g.row(c) * D + col0 + j, f);
+            __nv_bfloat162* h = reinterpret_cast<__nv_bfloat162*>(&o);
+#pragma unroll
+            for (int i = 0; i < 4; i++) h[i] = __floats2bfloat162_rn(f[2 * i] * mul, f[2 * i + 1] * mul);
+        }
+        *reinterpret_cast<int4*>(dst + c * ld + j) = o;
     }
 }
-// [BH,N,64,D] (bf16) → tile bf16 [64][ncols] (0 oltre la colonna lim)
+// [BH,N,64,D] (bf16) → tile bf16 [64][ncols] (0 oltre la colonna lim), 16 byte per lettura
 __device__ __forceinline__ void ldb_ch(bf16_t* dst, const bf16_t* src, int D, const Geo& g, int col0, int ncols,
-                                       int lim = 1 << 30) {
+                                       int lim = 1 << 30, int ld = LB) {
     const bf16_t* s = src + g.blk() * FZ_C * D;
-    for (int idx = threadIdx.x; idx < FZ_C * ncols; idx += FZ_NT) {
-        const int c = idx / ncols, j = idx % ncols;
-        dst[c * LB + j] = col0 + j < lim ? s[(size_t)c * D + col0 + j] : __float2bfloat16(0.0f);
+    const int nv = ncols >> 3;
+    for (int idx = threadIdx.x; idx < FZ_C * nv; idx += FZ_NT) {
+        const int c = idx / nv, j = (idx % nv) << 3;
+        *reinterpret_cast<int4*>(dst + c * ld + j) =
+            col0 + j < lim ? *reinterpret_cast<const int4*>(s + (size_t)c * D + col0 + j) : make_int4(0, 0, 0, 0);
     }
 }
 // registri (tile 64×64 del warp) → [BH,N,64,D] bf16, colonne col0.. (fino a lim), ·mul
@@ -969,9 +1006,9 @@ __device__ __forceinline__ void st_frag_ch(bf16_t* dst, int D, const float (&c)[
 #pragma unroll
     for (int n = 0; n < 4; n++)
 #pragma unroll
-        for (int e = 0; e < 4; e++) {
+        for (int e = 0; e < 4; e += 2) {                                          // (e, e+1): colonne vicine
             const int col = col0 + fp.col(n, e);
-            if (col < lim) d[(size_t)fp.row(e) * D + col] = __float2bfloat16(c[n][e] * mul);
+            if (col < lim) st2(d + (size_t)fp.row(e) * D + col, c[n][e] * mul, c[n][e + 1] * mul);
         }
 }
 // registri → [B,T,H,D] nel tipo TI (solo righe valide)
@@ -982,9 +1019,9 @@ __device__ __forceinline__ void st_frag_orig(TI* dst, int D, const float (&c)[4]
 #pragma unroll
     for (int n = 0; n < 4; n++)
 #pragma unroll
-        for (int e = 0; e < 4; e++) {
+        for (int e = 0; e < 4; e += 2) {
             const int r = fp.row(e), col = col0 + fp.col(n, e);
-            if (g.valid(r) && col < lim) dst[g.row(r) * D + col] = cvt<TI>(c[n][e] * mul);
+            if (g.valid(r) && col < lim) st2(dst + g.row(r) * D + col, c[n][e] * mul, c[n][e + 1] * mul);
         }
 }
 __device__ __forceinline__ void zero_frag(float (&c)[4][4]) {
@@ -1267,6 +1304,275 @@ __global__ void __launch_bounds__(FZ_NT) out_bwd_b3(const TI* __restrict__ q, co
     if (t < FZ_C) dgcp[G.blk() * FZ_C + t] = dgc[t];
 }
 
+// ── backward bf16 fuso ────────────────────────────────────────────────────────────────────────
+// B1 fuso = out_bwd_a2 + out_bwd_b3: dO, attn e q_dec si leggono una volta sola.
+//   ciclo su V:  dvext = attnᵀ dO,  dSst = q_decᵀ dO  (scritti a ogni passata)
+//                dq_dec += dO Sstᵀ, dattn += dO v_newᵀ (nei registri)
+//   poi come out_bwd_b3; dattn in fp32 va nello spazio di Sst e v_new, che dopo il ciclo non servono più.
+template <class TI>
+__global__ void __launch_bounds__(FZ_NT) out_bwd_ab(const TI* __restrict__ q, const TI* __restrict__ k,
+    const float* __restrict__ gcs, const bf16_t* __restrict__ attn, const TI* __restrict__ dO,
+    const bf16_t* __restrict__ sst, const bf16_t* __restrict__ vnew,
+    bf16_t* __restrict__ dvext, bf16_t* __restrict__ dsst,
+    TI* __restrict__ dq, bf16_t* __restrict__ dkp, float* __restrict__ dgcp, int T, int H, int N, int V, float scale)
+{
+    constexpr int L = LP;
+    extern __shared__ __align__(32) float sm[];
+    bf16_t *AB = reinterpret_cast<bf16_t*>(sm), *QB = AB + TILEB, *DB = QB + TILEB, *SB = DB + TILEB, *VB = SB + TILEB;
+    float* DAT = reinterpret_cast<float*>(SB);                                        // 64×68 float ≤ 2 tile bf16
+    float *gc = reinterpret_cast<float*>(VB + TILEB), *dgc = gc + FZ_C;
+    const Geo G(T, H, N);
+    const int t = threadIdx.x;
+    const FragPos<64> fp;
+    if (t < FZ_C) { gc[t] = gcs[G.blk() * FZ_C + t]; dgc[t] = 0.0f; }
+    __syncthreads();
+    ldb_ch(AB, attn, FZ_C, G, 0, FZ_C);
+    for (int idx = t; idx < TILE; idx += FZ_NT) {                                     // q_dec = q e^γ
+        const int i = idx / FZ_C, j = idx % FZ_C;
+        QB[i * LB + j] = __float2bfloat16(G.valid(i) ? ldv(q[G.row(i) * FZ_C + j]) * scale * __expf(gc[i]) : 0.0f);
+    }
+    float dqd[4][4] = {}, dat[4][4] = {};
+    for (int c0 = 0; c0 < V; c0 += 64) {
+        ldb_orig(DB, dO, V, G, c0, 64, 1.0f, V);
+        ldb_ch(SB, sst, V, G, c0, 64, V);
+        ldb_ch(VB, vnew, V, G, c0, 64, V);
+        __syncthreads();
+        {
+            float r[4][4] = {};
+            mma_acc<true, false, 64, bf16_t, bf16_t>(AB, LB, DB, LB, FZ_C, r);        // dvext = attnᵀ dO
+            st_frag_ch(dvext, V, r, G, c0, 1.0f, V);
+            zero_frag(r);
+            mma_acc<true, false, 64, bf16_t, bf16_t>(QB, LB, DB, LB, FZ_C, r);        // dSst = q_decᵀ dO
+            st_frag_ch(dsst, V, r, G, c0, 1.0f, V);
+        }
+        mma_acc<false, true, 64, bf16_t, bf16_t>(DB, LB, SB, LB, FZ_C, dqd);          // dq_dec += dO Sstᵀ
+        mma_acc<false, true, 64, bf16_t, bf16_t>(DB, LB, VB, LB, FZ_C, dat);          // dattn  += dO v_newᵀ
+        __syncthreads();
+    }
+#pragma unroll
+    for (int n = 0; n < 4; n++)
+#pragma unroll
+        for (int e = 0; e < 4; e++) DAT[fp.row(e) * L + fp.col(n, e)] = dat[n][e];
+    __syncthreads();
+    rowsum_add<FZ_C>(dgc, [&](int i, int j) { return DAT[i * L + j] * __bfloat162float(AB[i * LB + j]); });
+    colsum_add(dgc, [&](int i, int j) { return -DAT[i * L + j] * __bfloat162float(AB[i * LB + j]); });
+    __syncthreads();
+    for (int idx = t; idx < TILE; idx += FZ_NT) {
+        const int i = idx / FZ_C, j = idx % FZ_C, p = i * L + j;
+        DAT[p] = i >= j ? DAT[p] * __expf(gc[i] - gc[j]) : 0.0f;                    // d(q kᵀ)
+    }
+    ldb_orig(DB, q, FZ_C, G, 0, FZ_C, scale);
+    __syncthreads();
+    {
+        float pr[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (int n = 0; n < 4; n++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) pr[e >> 1] += dqd[n][e] * __bfloat162float(DB[fp.row(e) * LB + fp.col(n, e)]);
+        frag_row_add(dgc, fp.row(0), pr[0] * __expf(gc[fp.row(0)]));
+        frag_row_add(dgc, fp.row(2), pr[1] * __expf(gc[fp.row(2)]));
+#pragma unroll
+        for (int n = 0; n < 4; n++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) dqd[n][e] *= __expf(gc[fp.row(e)]);
+    }
+    {
+        float kr[4][4] = {};
+        mma_acc<true, false, 64, float, bf16_t>(DAT, L, DB, LB, FZ_C, kr);           // dk = d(qkᵀ)ᵀ q
+        st_frag_ch(dkp, FZ_C, kr, G, 0);
+    }
+    __syncthreads();
+    ldb_orig(DB, k, FZ_C, G, 0, FZ_C);
+    __syncthreads();
+    mma_acc<false, false, 64, float, bf16_t>(DAT, L, DB, LB, FZ_C, dqd);             // dq = dq_dec e^γ + d(qkᵀ) k
+    st_frag_orig(dq, FZ_C, dqd, G, 0, scale);
+    __syncthreads();
+    if (t < FZ_C) dgcp[G.blk() * FZ_C + t] = dgc[t];
+}
+
+// B2 fuso = prep_bwd_a2 + prep_bwd_v2 + prep_bwd_b2. Dipendono solo dal proprio blocco di token, quindi
+// dw, dkd, dT, dlast e dβ_v non passano più dalla memoria globale.
+//   fase 1, ciclo su V a passi di 32 (6 tile bf16):  dw = −dvt Sstᵀ, dkd = v_new dSnextᵀ, dlast = Σ dSnext⊙Sst,
+//            dT = (dvt vᵀ) diag(β), dv = β Tᵀ dvt, dβ += Σ (Tᵀ dvt)⊙v
+//   fase 2, come prep_bwd_b2 (due tile fp32 sullo stesso spazio della fase 1; dkd in un tile bf16 a parte)
+constexpr int LB32 = 40;                         // tile bf16 larghi 32: righe da 80 byte, niente conflitti di banco
+static_assert((TILEB + 5 * FZ_C * LB32) * 2 == 2 * TILEP * 4, "prep_bwd3: i tile della fase 1 occupano S1+S2");
+template <class TI>
+__global__ void __launch_bounds__(FZ_NT) prep_bwd3(const TI* __restrict__ k, const TI* __restrict__ v,
+    const float* __restrict__ beta, const float* __restrict__ gcs, const bf16_t* __restrict__ Tin,
+    const bf16_t* __restrict__ dvt, const bf16_t* __restrict__ sst, const bf16_t* __restrict__ vnew,
+    const bf16_t* __restrict__ dsnext, const bf16_t* __restrict__ dkp, const float* __restrict__ dgcp,
+    TI* __restrict__ dv, TI* __restrict__ dk, float* __restrict__ dbeta, float* __restrict__ dg, int T, int H, int N, int V)
+{
+    constexpr int L = LP, W = 32, TW = FZ_C * LB32;
+    extern __shared__ __align__(32) float sm[];
+    bf16_t *TB = reinterpret_cast<bf16_t*>(sm), *DVT = TB + TILEB, *SS = DVT + TW, *VN = SS + TW, *DS = VN + TW,
+           *VV = DS + TW;                                                             // fase 1
+    float *S1 = sm, *S2 = sm + TILEP;                                                 // fase 2
+    bf16_t* KDB = reinterpret_cast<bf16_t*>(sm + 2 * TILEP);
+    float *gc = reinterpret_cast<float*>(KDB + TILEB), *bt = gc + FZ_C, *dgc = bt + FZ_C, *db = dgc + FZ_C,
+          *red = db + FZ_C;
+    const Geo G(T, H, N);
+    const int t = threadIdx.x;
+    const size_t bk = G.blk();
+    const FragPos<64> fp;
+    const FragPos<W> fy;
+    auto kg = [&](int i, int j) { return G.valid(i) ? ldv(k[G.row(i) * FZ_C + j]) : 0.0f; };
+    if (t < FZ_C) {
+        gc[t] = gcs[bk * FZ_C + t];
+        bt[t] = G.valid(t) ? beta[G.row(t)] : 0.0f;
+        dgc[t] = dgcp[bk * FZ_C + t];
+        db[t] = 0.0f;
+    }
+    ldb_ch(TB, Tin, FZ_C, G, 0, FZ_C);
+    float dt[4][4] = {}, dkd[4][4] = {}, dl = 0.0f;
+    {
+        float dwr[4][4] = {};
+        for (int c0 = 0; c0 < V; c0 += W) {
+            ldb_ch(DVT, dvt, V, G, c0, W, 1 << 30, LB32);
+            ldb_ch(SS, sst, V, G, c0, W, 1 << 30, LB32);
+            ldb_ch(VN, vnew, V, G, c0, W, 1 << 30, LB32);
+            ldb_ch(DS, dsnext, V, G, c0, W, 1 << 30, LB32);
+            ldb_orig(VV, v, V, G, c0, W, 1.0f, 1 << 30, LB32);
+            __syncthreads();
+            for (int idx = t; idx < FZ_C * W; idx += FZ_NT) {
+                const int p = (idx / W) * LB32 + idx % W;
+                dl += __bfloat162float(DS[p]) * __bfloat162float(SS[p]);
+            }
+            mma_acc<false, true, 64, bf16_t, bf16_t>(DVT, LB32, SS, LB32, W, dwr);    // dvt Sstᵀ
+            mma_acc<false, true, 64, bf16_t, bf16_t>(VN, LB32, DS, LB32, W, dkd);     // dkd += v_new dSnextᵀ
+            mma_acc<false, true, 64, bf16_t, bf16_t>(DVT, LB32, VV, LB32, W, dt);     // dvt vᵀ
+            float y[W / 16][4] = {};
+            mma_acc<true, false, W, bf16_t, bf16_t>(TB, LB, DVT, LB32, FZ_C, y);      // Y = Tᵀ dvt
+            float pr[2] = {0.0f, 0.0f};
+#pragma unroll
+            for (int n = 0; n < W / 16; n++)
+#pragma unroll
+                for (int e = 0; e < 4; e += 2) {
+                    const int r = fy.row(e), c = c0 + fy.col(n, e);
+                    if (G.valid(r)) {
+                        const TI* vp = v + G.row(r) * V + c;
+                        pr[e >> 1] += y[n][e] * ldv(vp[0]) + y[n][e + 1] * ldv(vp[1]);
+                        st2(dv + G.row(r) * V + c, bt[r] * y[n][e], bt[r] * y[n][e + 1]);   // dv = β Tᵀ dvt
+                    }
+                }
+            frag_row_add(db, fy.row(0), pr[0]);
+            frag_row_add(db, fy.row(2), pr[1]);
+            __syncthreads();
+        }
+#pragma unroll
+        for (int n = 0; n < 4; n++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int r = fp.row(e), c = fp.col(n, e);
+                S2[r * L + c] = -dwr[n][e];                                          // S2 = dw
+                KDB[r * LB + c] = __float2bfloat16(dkd[n][e]);
+                dt[n][e] *= bt[c];                                                   // dT = (dvt vᵀ) diag(β)
+            }
+    }
+    const float dlv = block_sum(dl, red);                                             // contiene __syncthreads
+    for (int idx = t; idx < TILE; idx += FZ_NT) {
+        const int i = idx / FZ_C, j = idx % FZ_C;
+        S1[i * L + j] = kg(i, j) * bt[i] * __expf(gc[i]);                            // kβe
+    }
+    __syncthreads();
+    mma_acc<false, true, 64>(S2, L, S1, L, FZ_C, dt);                                 // dT += dw kβeᵀ
+    __syncthreads();
+    ld_ch(S1, L, Tin, FZ_C, G, 0, FZ_C);                                              // T
+    __syncthreads();
+    float dkr[4][4] = {};
+    mma_acc<true, false, 64>(S1, L, S2, L, FZ_C, dkr);                                // d(kβe) = Tᵀ dw
+    __syncthreads();
+#pragma unroll
+    for (int n = 0; n < 4; n++)
+#pragma unroll
+        for (int e = 0; e < 4; e++) S2[fp.row(e) * L + fp.col(n, e)] = dt[n][e];     // S2 = dT
+    {
+        float pb[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (int n = 0; n < 4; n++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int r = fp.row(e);
+                pb[e >> 1] += dkr[n][e] * kg(r, fp.col(n, e)) * __expf(gc[r]);
+            }
+        frag_row_add(db, fp.row(0), pb[0]);
+        frag_row_add(db, fp.row(2), pb[1]);
+        frag_row_add(dgc, fp.row(0), pb[0] * bt[fp.row(0)]);
+        frag_row_add(dgc, fp.row(2), pb[1] * bt[fp.row(2)]);
+#pragma unroll
+        for (int n = 0; n < 4; n++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) { const int r = fp.row(e); dkr[n][e] *= bt[r] * __expf(gc[r]); }
+    }
+    __syncthreads();
+    mm<2, true, false, 64>(S1, L, S2, L, S2, L, FZ_C, false);                       // Tᵀ dT
+    mm<2, false, true, 64>(S2, L, S1, L, S2, L, FZ_C, false);                       // dA = Tᵀ dT Tᵀ
+    for (int idx = t; idx < TILE; idx += FZ_NT) {
+        const int i = idx / FZ_C, j = idx % FZ_C, p = i * L + j;
+        S2[p] = i > j ? S2[p] * __expf(gc[i] - gc[j]) : 0.0f;                         // Q
+        S1[p] = kg(i, j) * bt[i];                                                    // βk
+    }
+    __syncthreads();
+    float rr[4][4] = {};
+    mma_acc<true, false, 64>(S2, L, S1, L, FZ_C, rr);                                // R2 = Qᵀ (βk)
+    {
+        float pr[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (int n = 0; n < 4; n++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                pr[e >> 1] += kg(fp.row(e), fp.col(n, e)) * rr[n][e];
+                dkr[n][e] -= rr[n][e];
+            }
+        frag_row_add(dgc, fp.row(0), pr[0]);
+        frag_row_add(dgc, fp.row(2), pr[1]);
+    }
+    __syncthreads();
+    ld_orig(S1, L, k, FZ_C, G, 0, FZ_C);                                            // k
+    __syncthreads();
+    zero_frag(rr);
+    mma_acc<false, false, 64>(S2, L, S1, L, FZ_C, rr);                               // R1 = Q k
+    const float gl = gc[FZ_C - 1];
+    const bf16_t* dkpb = dkp + bk * TILE;
+    float part = 0.0f;
+    {
+        float p1[2] = {0.0f, 0.0f}, p2[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (int n = 0; n < 4; n++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int r = fp.row(e), c = fp.col(n, e);
+                const float kv = S1[r * L + c], ee = __expf(gl - gc[r]);
+                p1[e >> 1] += kv * rr[n][e];                                          // Σ k·R1
+                dkr[n][e] -= bt[r] * rr[n][e];
+                const float kdv = __bfloat162float(KDB[r * LB + c]);
+                p2[e >> 1] += kdv * kv * ee;                                          // kd = k e^(γ_last − γ)
+                dkr[n][e] += kdv * ee + __bfloat162float(dkpb[r * FZ_C + c]);
+            }
+        part = p2[0] + p2[1];
+        frag_row_add(db, fp.row(0), -p1[0]);
+        frag_row_add(db, fp.row(2), -p1[1]);
+        frag_row_add(dgc, fp.row(0), -bt[fp.row(0)] * p1[0] - p2[0]);
+        frag_row_add(dgc, fp.row(2), -bt[fp.row(2)] * p1[1] - p2[1]);
+    }
+    const float dgl = block_sum(part, red) + dlv * __expf(gl);
+    __syncthreads();
+    if (t == 0) {
+        dgc[FZ_C - 1] += dgl;
+        for (int c = FZ_C - 2; c >= 0; c--) dgc[c] += dgc[c + 1];                    // cumsum al contrario
+    }
+    __syncthreads();
+#pragma unroll
+    for (int n = 0; n < 4; n++)
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+            const int r = fp.row(e);
+            if (G.valid(r)) dk[G.row(r) * FZ_C + fp.col(n, e)] = cvt<TI>(dkr[n][e]);
+        }
+    if (t < FZ_C && G.valid(t)) { dbeta[G.row(t)] = db[t]; dg[G.row(t)] = dgc[t]; }
+}
+
 // ── passaggio di stato sui tensor core (intermedi bf16, K = 64) ────────────────────────────────
 // Stesse formule di statepass_kernel (flashgdn_chunk.cuh), ma le due moltiplicazioni per blocco di token sono mm bf16:
 //   forward:  X = u − w·S            S = last·S + kdᵀ·X
@@ -1388,6 +1694,8 @@ constexpr int SM_B1Ab = 3 * TILEB * 2 + FZ_C * 4;                         // 27.
 constexpr int SM_B2Ab = 4 * TILEB * 2 + 8 * 4;                            // 36.0 KB
 constexpr int SM_B1Bb = TILEP * 4 + 3 * TILEB * 2 + 2 * FZ_C * 4;         // 44.5 KB
 constexpr int SM_B2B2 = (2 * TILEP + 4 * FZ_C + 8) * 4;                   // 35.9 KB
+constexpr int SM_B1ABb = 5 * TILEB * 2 + 2 * FZ_C * 4;                     // 45.5 KB (B1 fuso)
+constexpr int SM_B2ALL = 2 * TILEP * 4 + TILEB * 2 + (4 * FZ_C + 8) * 4;   // 44.0 KB (B2 fuso)
 constexpr int SM_B2V2 = (TILEP + 2 * FZ_C * L16 + 2 * FZ_C) * 4;          // 28.2 KB
 static_assert(3 * FZ_C * L16 <= TILE, "i 3 tile stretti di out_bwd_b devono stare in X");
 

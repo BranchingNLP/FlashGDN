@@ -237,19 +237,17 @@ static void fused_bwd_impl(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
     auto st = at::cuda::getCurrentCUDAStream();
     const int BH = q.size(0) * H;
     const dim3 grid(N, BH);
-    if constexpr (TC == 2)
-        fz_go(out_bwd_a2<TI>, SM_B1Ab, grid, st, CP<TI>(q), CP<float>(gcs), CP<TM>(attn), CP<TI>(dO), MP<TM>(dvext),
-              MP<TM>(dsst), T, H, N, V, scale);
-    else
+    if constexpr (TC == 2) {                       // B1 fuso: un kernel al posto di out_bwd_a2 + out_bwd_b3
+        fz_go(out_bwd_ab<TI>, SM_B1ABb, grid, st, CP<TI>(q), CP<TI>(k), CP<float>(gcs), CP<TM>(attn), CP<TI>(dO),
+              CP<TM>(sst), CP<TM>(vnew), MP<TM>(dvext), MP<TM>(dsst), MP<TI>(dq), MP<TM>(dkp), MP<float>(dgcp),
+              T, H, N, V, scale);
+    } else {
         fz_go(out_bwd_a<TC, TI>, SM_B1A, grid, st, CP<TI>(q), CP<float>(gcs), CP<TM>(attn), CP<TI>(dO), MP<TM>(dvext),
               MP<TM>(dsst), T, H, N, V, scale);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    if constexpr (TC == 2)
-        fz_go(out_bwd_b3<TI>, SM_B1Bb, grid, st, CP<TI>(q), CP<TI>(k), CP<float>(gcs), CP<TM>(attn), CP<TI>(dO),
-              CP<TM>(sst), CP<TM>(vnew), MP<TI>(dq), MP<TM>(dkp), MP<float>(dgcp), T, H, N, V, scale);
-    else
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
         fz_go(out_bwd_b<TC, TI>, SM_B1B, grid, st, CP<TI>(q), CP<TI>(k), CP<float>(gcs), CP<TM>(attn), CP<TI>(dO),
               CP<TM>(sst), CP<TM>(vnew), MP<TI>(dq), MP<TM>(dkp), MP<float>(dgcp), T, H, N, V, scale);
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     if constexpr (TC != 0)
         statepass_tc_bwd_launch(CP<TM>(w), CP<TM>(kd), CP<float>(last), CP<TM>(dvext), CP<TM>(dsst), dsfp, MP<TM>(dvt),
@@ -258,6 +256,13 @@ static void fused_bwd_impl(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
         statepass_bwd_launch<TM>(CP<TM>(w), CP<TM>(kd), CP<float>(last), CP<TM>(dvext), CP<TM>(dsst), dsfp, MP<TM>(dvt),
                                  MP<TM>(dsnext), MP<float>(ds0), BH, N, 64, V, st);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if constexpr (TC == 2) {                       // B2 fuso: un kernel al posto dei tre prep_bwd
+        fz_go(prep_bwd3<TI>, SM_B2ALL, grid, st, CP<TI>(k), CP<TI>(v), CP<float>(beta), CP<float>(gcs), CP<TM>(Tm),
+              CP<TM>(dvt), CP<TM>(sst), CP<TM>(vnew), CP<TM>(dsnext), CP<TM>(dkp), CP<float>(dgcp),
+              MP<TI>(dv), MP<TI>(dk), MP<float>(dbeta), MP<float>(dg), T, H, N, V);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+    }
     if constexpr (TC == 2)
         fz_go(prep_bwd_a2, SM_B2Ab, grid, st, CP<TM>(dvt), CP<TM>(sst), CP<TM>(vnew), CP<TM>(dsnext), MP<TM>(dw),
               MP<TM>(dkd), MP<float>(dlast), T, H, N, V);

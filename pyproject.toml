@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flashgdn"
-version = "0.2.0"
+version = "0.2.1"
 description = "Gated DeltaNet written from scratch in C and CUDA: recurrent and chunked forms, forward and backward"
 readme = "README.md"
 license = { text = "MIT" }
