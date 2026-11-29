@@ -124,7 +124,7 @@ def fwd(f):
 
 def fwdbwd(f):
     o, _ = f(*x[:5])
-    torch.autograd.grad((o * dO).sum(), x[:5])
+    torch.autograd.grad(o, x[:5], dO)                 # dO passato direttamente: si misura solo il kernel
 
 
 def row(name, f, pre=lambda: None):
@@ -153,12 +153,14 @@ except Exception as e:
     print(f"(fla non disponibile per il confronto: {type(e).__name__})")
 
 setf("1", "bf16")
+x = [t.detach().bfloat16().requires_grad_() for t in xf[:3]] + xf[3:]   # profilo con input bf16, come in training
+dO = dO.bfloat16()
 try:
     from torch.profiler import profile, ProfilerActivity
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         for _ in range(3): fwdbwd(gdn_chunk)
         torch.cuda.synchronize()
-    print("\nfusa bf16, dove va il tempo (3 iterazioni):")
+    print("\nfusa bf16, input bf16, dove va il tempo (3 iterazioni):")
     print(prof.key_averages().table(sort_by="cuda_time_total", row_limit=14))
 except Exception as e:
     print(f"(profiler non disponibile: {e})")

@@ -1396,7 +1396,7 @@ __global__ void __launch_bounds__(FZ_NT) out_bwd_ab(const TI* __restrict__ q, co
 //            dT = (dvt vᵀ) diag(β), dv = β Tᵀ dvt, dβ += Σ (Tᵀ dvt)⊙v
 //   fase 2, come prep_bwd_b2 (due tile fp32 sullo stesso spazio della fase 1; dkd in un tile bf16 a parte)
 constexpr int LB32 = 40;                         // tile bf16 larghi 32: righe da 80 byte, niente conflitti di banco
-static_assert((TILEB + 5 * FZ_C * LB32) * 2 == 2 * TILEP * 4, "prep_bwd3: i tile della fase 1 occupano S1+S2");
+static_assert((TILEB + 5 * FZ_C * LB32) * 2 <= 2 * TILEB * 2 + TILEP * 4, "prep_bwd3: la fase 1 non deve toccare dkd");
 template <class TI>
 __global__ void __launch_bounds__(FZ_NT) prep_bwd3(const TI* __restrict__ k, const TI* __restrict__ v,
     const float* __restrict__ beta, const float* __restrict__ gcs, const bf16_t* __restrict__ Tin,
@@ -1406,10 +1406,14 @@ __global__ void __launch_bounds__(FZ_NT) prep_bwd3(const TI* __restrict__ k, con
 {
     constexpr int L = LP, W = 32, TW = FZ_C * LB32;
     extern __shared__ __align__(32) float sm[];
+    // fase 1 (ciclo su V): T e 5 tile larghi 32, tutti bf16 — byte [0, 34816)
     bf16_t *TB = reinterpret_cast<bf16_t*>(sm), *DVT = TB + TILEB, *SS = DVT + TW, *VN = SS + TW, *DS = VN + TW,
-           *VV = DS + TW;                                                             // fase 1
-    float *S1 = sm, *S2 = sm + TILEP;                                                 // fase 2
-    bf16_t* KDB = reinterpret_cast<bf16_t*>(sm + 2 * TILEP);
+           *VV = DS + TW;
+    // fase 2: S1 bf16 (operandi: kβe, T, βk), S2 fp32 (dw, dT, dA, Q), k in bf16 — stesso spazio della fase 1
+    bf16_t* S1 = reinterpret_cast<bf16_t*>(sm);
+    float* S2 = sm + TILEB / 2;
+    bf16_t* KB = reinterpret_cast<bf16_t*>(S2 + TILEP);
+    bf16_t* KDB = KB + TILEB;                                                         // dkd, dalla fine della fase 1
     float *gc = reinterpret_cast<float*>(KDB + TILEB), *bt = gc + FZ_C, *dgc = bt + FZ_C, *db = dgc + FZ_C,
           *red = db + FZ_C;
     const Geo G(T, H, N);
@@ -1417,7 +1421,7 @@ __global__ void __launch_bounds__(FZ_NT) prep_bwd3(const TI* __restrict__ k, con
     const size_t bk = G.blk();
     const FragPos<64> fp;
     const FragPos<W> fy;
-    auto kg = [&](int i, int j) { return G.valid(i) ? ldv(k[G.row(i) * FZ_C + j]) : 0.0f; };
+    auto kb = [&](int i, int j) { return __bfloat162float(KB[i * LB + j]); };
     if (t < FZ_C) {
         gc[t] = gcs[bk * FZ_C + t];
         bt[t] = G.valid(t) ? beta[G.row(t)] : 0.0f;
@@ -1449,12 +1453,10 @@ __global__ void __launch_bounds__(FZ_NT) prep_bwd3(const TI* __restrict__ k, con
             for (int n = 0; n < W / 16; n++)
 #pragma unroll
                 for (int e = 0; e < 4; e += 2) {
-                    const int r = fy.row(e), c = c0 + fy.col(n, e);
-                    if (G.valid(r)) {
-                        const TI* vp = v + G.row(r) * V + c;
-                        pr[e >> 1] += y[n][e] * ldv(vp[0]) + y[n][e + 1] * ldv(vp[1]);
-                        st2(dv + G.row(r) * V + c, bt[r] * y[n][e], bt[r] * y[n][e + 1]);   // dv = β Tᵀ dvt
-                    }
+                    const int r = fy.row(e), c = fy.col(n, e);
+                    const __nv_bfloat162 vv = *reinterpret_cast<const __nv_bfloat162*>(VV + r * LB32 + c);
+                    pr[e >> 1] += y[n][e] * __low2float(vv) + y[n][e + 1] * __high2float(vv);
+                    if (G.valid(r)) st2(dv + G.row(r) * V + c0 + c, bt[r] * y[n][e], bt[r] * y[n][e + 1]);   // dv = β Tᵀ dvt
                 }
             frag_row_add(db, fy.row(0), pr[0]);
             frag_row_add(db, fy.row(2), pr[1]);
@@ -1470,18 +1472,19 @@ __global__ void __launch_bounds__(FZ_NT) prep_bwd3(const TI* __restrict__ k, con
                 dt[n][e] *= bt[c];                                                   // dT = (dvt vᵀ) diag(β)
             }
     }
+    ldb_orig(KB, k, FZ_C, G, 0, FZ_C);                                               // k, una volta sola
     const float dlv = block_sum(dl, red);                                             // contiene __syncthreads
     for (int idx = t; idx < TILE; idx += FZ_NT) {
         const int i = idx / FZ_C, j = idx % FZ_C;
-        S1[i * L + j] = kg(i, j) * bt[i] * __expf(gc[i]);                            // kβe
+        S1[i * LB + j] = __float2bfloat16(kb(i, j) * bt[i] * __expf(gc[i]));          // kβe
     }
     __syncthreads();
-    mma_acc<false, true, 64>(S2, L, S1, L, FZ_C, dt);                                 // dT += dw kβeᵀ
+    mma_acc<false, true, 64, float, bf16_t>(S2, L, S1, LB, FZ_C, dt);                 // dT += dw kβeᵀ
     __syncthreads();
-    ld_ch(S1, L, Tin, FZ_C, G, 0, FZ_C);                                              // T
+    ldb_ch(S1, Tin, FZ_C, G, 0, FZ_C);                                                // T
     __syncthreads();
     float dkr[4][4] = {};
-    mma_acc<true, false, 64>(S1, L, S2, L, FZ_C, dkr);                                // d(kβe) = Tᵀ dw
+    mma_acc<true, false, 64, bf16_t, float>(S1, LB, S2, L, FZ_C, dkr);                // d(kβe) = Tᵀ dw
     __syncthreads();
 #pragma unroll
     for (int n = 0; n < 4; n++)
@@ -1494,7 +1497,7 @@ __global__ void __launch_bounds__(FZ_NT) prep_bwd3(const TI* __restrict__ k, con
 #pragma unroll
             for (int e = 0; e < 4; e++) {
                 const int r = fp.row(e);
-                pb[e >> 1] += dkr[n][e] * kg(r, fp.col(n, e)) * __expf(gc[r]);
+                pb[e >> 1] += dkr[n][e] * kb(r, fp.col(n, e)) * __expf(gc[r]);
             }
         frag_row_add(db, fp.row(0), pb[0]);
         frag_row_add(db, fp.row(2), pb[1]);
@@ -1506,33 +1509,30 @@ __global__ void __launch_bounds__(FZ_NT) prep_bwd3(const TI* __restrict__ k, con
             for (int e = 0; e < 4; e++) { const int r = fp.row(e); dkr[n][e] *= bt[r] * __expf(gc[r]); }
     }
     __syncthreads();
-    mm<2, true, false, 64>(S1, L, S2, L, S2, L, FZ_C, false);                       // Tᵀ dT
-    mm<2, false, true, 64>(S2, L, S1, L, S2, L, FZ_C, false);                       // dA = Tᵀ dT Tᵀ
+    mm<2, true, false, 64, bf16_t, float>(S1, LB, S2, L, S2, L, FZ_C, false);       // Tᵀ dT
+    mm<2, false, true, 64, float, bf16_t>(S2, L, S1, LB, S2, L, FZ_C, false);       // dA = Tᵀ dT Tᵀ
     for (int idx = t; idx < TILE; idx += FZ_NT) {
         const int i = idx / FZ_C, j = idx % FZ_C, p = i * L + j;
         S2[p] = i > j ? S2[p] * __expf(gc[i] - gc[j]) : 0.0f;                         // Q
-        S1[p] = kg(i, j) * bt[i];                                                    // βk
+        S1[i * LB + j] = __float2bfloat16(kb(i, j) * bt[i]);                          // βk
     }
     __syncthreads();
     float rr[4][4] = {};
-    mma_acc<true, false, 64>(S2, L, S1, L, FZ_C, rr);                                // R2 = Qᵀ (βk)
+    mma_acc<true, false, 64, float, bf16_t>(S2, L, S1, LB, FZ_C, rr);                // R2 = Qᵀ (βk)
     {
         float pr[2] = {0.0f, 0.0f};
 #pragma unroll
         for (int n = 0; n < 4; n++)
 #pragma unroll
             for (int e = 0; e < 4; e++) {
-                pr[e >> 1] += kg(fp.row(e), fp.col(n, e)) * rr[n][e];
+                pr[e >> 1] += kb(fp.row(e), fp.col(n, e)) * rr[n][e];
                 dkr[n][e] -= rr[n][e];
             }
         frag_row_add(dgc, fp.row(0), pr[0]);
         frag_row_add(dgc, fp.row(2), pr[1]);
     }
-    __syncthreads();
-    ld_orig(S1, L, k, FZ_C, G, 0, FZ_C);                                            // k
-    __syncthreads();
     zero_frag(rr);
-    mma_acc<false, false, 64>(S2, L, S1, L, FZ_C, rr);                               // R1 = Q k
+    mma_acc<false, false, 64, float, bf16_t>(S2, L, KB, LB, FZ_C, rr);               // R1 = Q k
     const float gl = gc[FZ_C - 1];
     const bf16_t* dkpb = dkp + bk * TILE;
     float part = 0.0f;
@@ -1541,14 +1541,22 @@ __global__ void __launch_bounds__(FZ_NT) prep_bwd3(const TI* __restrict__ k, con
 #pragma unroll
         for (int n = 0; n < 4; n++)
 #pragma unroll
-            for (int e = 0; e < 4; e++) {
+            for (int e = 0; e < 4; e += 2) {                                          // (e, e+1): colonne vicine
                 const int r = fp.row(e), c = fp.col(n, e);
-                const float kv = S1[r * L + c], ee = __expf(gl - gc[r]);
-                p1[e >> 1] += kv * rr[n][e];                                          // Σ k·R1
-                dkr[n][e] -= bt[r] * rr[n][e];
-                const float kdv = __bfloat162float(KDB[r * LB + c]);
-                p2[e >> 1] += kdv * kv * ee;                                          // kd = k e^(γ_last − γ)
-                dkr[n][e] += kdv * ee + __bfloat162float(dkpb[r * FZ_C + c]);
+                const float ee = __expf(gl - gc[r]);
+                const __nv_bfloat162 kk = *reinterpret_cast<const __nv_bfloat162*>(KB + r * LB + c);
+                const __nv_bfloat162 kd2 = *reinterpret_cast<const __nv_bfloat162*>(KDB + r * LB + c);
+                const __nv_bfloat162 kp2 = *reinterpret_cast<const __nv_bfloat162*>(dkpb + r * FZ_C + c);
+                const float kv[2] = {__low2float(kk), __high2float(kk)};
+                const float kdv[2] = {__low2float(kd2), __high2float(kd2)};
+                const float kpv[2] = {__low2float(kp2), __high2float(kp2)};
+#pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    p1[e >> 1] += kv[h] * rr[n][e + h];                               // Σ k·R1
+                    dkr[n][e + h] -= bt[r] * rr[n][e + h];
+                    p2[e >> 1] += kdv[h] * kv[h] * ee;                                // kd = k e^(γ_last − γ)
+                    dkr[n][e + h] += kdv[h] * ee + kpv[h];
+                }
             }
         part = p2[0] + p2[1];
         frag_row_add(db, fp.row(0), -p1[0]);
@@ -1566,9 +1574,9 @@ __global__ void __launch_bounds__(FZ_NT) prep_bwd3(const TI* __restrict__ k, con
 #pragma unroll
     for (int n = 0; n < 4; n++)
 #pragma unroll
-        for (int e = 0; e < 4; e++) {
+        for (int e = 0; e < 4; e += 2) {
             const int r = fp.row(e);
-            if (G.valid(r)) dk[G.row(r) * FZ_C + fp.col(n, e)] = cvt<TI>(dkr[n][e]);
+            if (G.valid(r)) st2(dk + G.row(r) * FZ_C + fp.col(n, e), dkr[n][e], dkr[n][e + 1]);
         }
     if (t < FZ_C && G.valid(t)) { dbeta[G.row(t)] = db[t]; dg[G.row(t)] = dgc[t]; }
 }
@@ -1695,7 +1703,7 @@ constexpr int SM_B2Ab = 4 * TILEB * 2 + 8 * 4;                            // 36.
 constexpr int SM_B1Bb = TILEP * 4 + 3 * TILEB * 2 + 2 * FZ_C * 4;         // 44.5 KB
 constexpr int SM_B2B2 = (2 * TILEP + 4 * FZ_C + 8) * 4;                   // 35.9 KB
 constexpr int SM_B1ABb = 5 * TILEB * 2 + 2 * FZ_C * 4;                     // 45.5 KB (B1 fuso)
-constexpr int SM_B2ALL = 2 * TILEP * 4 + TILEB * 2 + (4 * FZ_C + 8) * 4;   // 44.0 KB (B2 fuso)
+constexpr int SM_B2ALL = 3 * TILEB * 2 + TILEP * 4 + (4 * FZ_C + 8) * 4;   // 45.0 KB (B2 fuso)
 constexpr int SM_B2V2 = (TILEP + 2 * FZ_C * L16 + 2 * FZ_C) * 4;          // 28.2 KB
 static_assert(3 * FZ_C * L16 <= TILE, "i 3 tile stretti di out_bwd_b devono stare in X");
 
