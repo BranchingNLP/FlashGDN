@@ -6,7 +6,7 @@
 Built for [Grace](https://huggingface.co/BranchingNLP), BranchingNLP's family of small hybrid language models,
 where it runs both training and chat serving.
 
-- **Faster than fla** on forward + backward: 3.0 ms vs 3.4 ms on an RTX 3070, 32 ms vs 74 ms on a free Colab T4.
+- **Faster than fla** on forward + backward in bf16 on Ampere: 3.0 ms vs 3.4 ms on an RTX 3070.
 - Hand-written CUDA: fused chunked kernels, hand-derived backward, bf16 tensor cores via raw `mma.sync`.
 - Drop-in for [fla](https://github.com/fla-org/flash-linear-attention): `flashgdn.patch_fla()`.
 
@@ -59,7 +59,8 @@ One GDN layer of Grace (batch 4 × 2048 tokens, 12 heads, K = 64, V = 128), RTX 
 | FlashGDN chunked, PyTorch + `torch.compile` + state kernel | fp32 | 4.5 ms | 12.6 ms |
 | FlashGDN recurrent | fp32 | 2.6 ms | 44.2 ms |
 
-Tesla T4 (Colab free tier, sm_75, fp16 inputs; on Turing FlashGDN runs in exact fp32 mode):
+Tesla T4 (Colab free tier, sm_75, fp16 inputs). Turing has no bf16 tensor cores, so FlashGDN runs its exact fp32 path
+and fla runs on hardware its Triton kernels aren't tuned for: read this as "usable on Turing", not as a head-to-head:
 
 | implementation | forward | forward + backward |
 |---|---:|---:|
