@@ -1591,9 +1591,12 @@ template <bool BWD>
 __global__ void __launch_bounds__(FZ_NT) statepass_tc(
     const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ Bm, const float* __restrict__ last,
     const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ E, const float* __restrict__ init,
-    __nv_bfloat16* __restrict__ Y, __nv_bfloat16* __restrict__ SS, float* __restrict__ fin, int N, int V)
+    __nv_bfloat16* __restrict__ Y, __nv_bfloat16* __restrict__ SS, float* __restrict__ fin, int N, int V,
+    const int* __restrict__ sid)
 {
+    // sid: sequenze impacchettate, come in statepass_kernel (flashgdn_chunk.cuh)
     using bf = __nv_bfloat16;
+    const size_t BHn = gridDim.y;
     const int bh = blockIdx.y, j0 = blockIdx.x * SP_CB, t = threadIdx.x;
     __shared__ __align__(16) bf As[FZ_C * SP_LA];
     __shared__ __align__(16) bf Bs[FZ_C * SP_LA];
@@ -1622,7 +1625,8 @@ __global__ void __launch_bounds__(FZ_NT) statepass_tc(
 
     for (int idx = t; idx < FZ_C * SP_CB; idx += FZ_NT) {
         const int r = idx / SP_CB, c2 = j0 + idx % SP_CB;
-        Ss[r * SP_LS + idx % SP_CB] = (init != nullptr && c2 < V) ? init[((size_t)bh * FZ_C + r) * V + c2] : 0.0f;
+        const size_t s0i = sid != nullptr ? sid[BWD ? N - 1 : 0] : 0;
+        Ss[r * SP_LS + idx % SP_CB] = (init != nullptr && c2 < V) ? init[((s0i * BHn + bh) * FZ_C + r) * V + c2] : 0.0f;
     }
     float xr[4];
     {
@@ -1636,6 +1640,19 @@ __global__ void __launch_bounds__(FZ_NT) statepass_tc(
         const size_t blk = (size_t)bh * N + n;
         flashgdn_cp_wait();
         __syncthreads();                                              // As, Xs, Ss pronti
+        if (sid != nullptr && step > 0) {                             // cambio di sequenza
+            const int sp = sid[BWD ? n + 1 : n - 1], sc = sid[n];
+            if (sp != sc) {
+                for (int idx = t; idx < FZ_C * SP_CB; idx += FZ_NT) {
+                    const int r = idx / SP_CB, c = idx % SP_CB, c2 = j0 + c;
+                    if (c2 < V) {
+                        if (fin != nullptr) fin[(((size_t)sp * BHn + bh) * FZ_C + r) * V + c2] = Ss[r * SP_LS + c];
+                        Ss[r * SP_LS + c] = init != nullptr ? init[(((size_t)sc * BHn + bh) * FZ_C + r) * V + c2] : 0.0f;
+                    }
+                }
+                __syncthreads();
+            }
+        }
         load_mat(Bs, Bm + blk * TILE);                                // arriva durante la fase 1
         for (int idx = t; idx < FZ_C * SP_CB; idx += FZ_NT) {
             const int r = idx / SP_CB, c2 = j0 + idx % SP_CB;
@@ -1668,23 +1685,24 @@ __global__ void __launch_bounds__(FZ_NT) statepass_tc(
     if (fin != nullptr) {
         for (int idx = t; idx < FZ_C * SP_CB; idx += FZ_NT) {
             const int r = idx / SP_CB, c2 = j0 + idx % SP_CB;
-            if (c2 < V) fin[((size_t)bh * FZ_C + r) * V + c2] = Ss[r * SP_LS + idx % SP_CB];
+            const size_t sl = sid != nullptr ? sid[BWD ? 0 : N - 1] : 0;
+            if (c2 < V) fin[((sl * BHn + bh) * FZ_C + r) * V + c2] = Ss[r * SP_LS + idx % SP_CB];
         }
     }
 }
 
 inline void statepass_tc_fwd_launch(const __nv_bfloat16* u, const __nv_bfloat16* w, const __nv_bfloat16* kd,
                                     const float* last, const float* s0, __nv_bfloat16* vnew, __nv_bfloat16* sst,
-                                    float* s_fin, int BH, int N, int V, cudaStream_t st) {
+                                    float* s_fin, int BH, int N, int V, cudaStream_t st, const int* sid = nullptr) {
     const dim3 grid((V + SP_CB - 1) / SP_CB, BH);
-    statepass_tc<false><<<grid, FZ_NT, 0, st>>>(w, kd, last, u, nullptr, s0, vnew, sst, s_fin, N, V);
+    statepass_tc<false><<<grid, FZ_NT, 0, st>>>(w, kd, last, u, nullptr, s0, vnew, sst, s_fin, N, V, sid);
 }
 inline void statepass_tc_bwd_launch(const __nv_bfloat16* w, const __nv_bfloat16* kd, const float* last,
                                     const __nv_bfloat16* dvext, const __nv_bfloat16* dsst, const float* ds_fin,
                                     __nv_bfloat16* dvt, __nv_bfloat16* dsnext, float* ds0, int BH, int N, int V,
-                                    cudaStream_t st) {
+                                    cudaStream_t st, const int* sid = nullptr) {
     const dim3 grid((V + SP_CB - 1) / SP_CB, BH);
-    statepass_tc<true><<<grid, FZ_NT, 0, st>>>(kd, w, last, dvext, dsst, ds_fin, dvt, dsnext, ds0, N, V);
+    statepass_tc<true><<<grid, FZ_NT, 0, st>>>(kd, w, last, dvext, dsst, ds_fin, dvt, dsnext, ds0, N, V, sid);
 }
 
 // memoria condivisa (byte) di ogni kernel

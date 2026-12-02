@@ -17,7 +17,7 @@ valori grezzi e fa il resto dentro il kernel; qui lo stesso si fa in PyTorch pri
   use_beta_sigmoid_in_kernel:  β = sigmoid(β)        allow_neg_eigval: β = 2β
   use_qk_l2norm_in_kernel:     q, k normalizzati L2 (in fp32)
   state_v_first:               lo stato è [B, H, V, K] invece di [B, H, K, V]
-I casi che FlashGDN non copre (cu_seqlens / sequenze impacchettate, context parallel, head_first, K > 64,
+cu_seqlens (sequenze impacchettate) è supportato. I casi che FlashGDN non copre (context parallel, head_first, K > 64,
 tensori su CPU) passano al kernel originale di fla, se fla è installato.
 """
 import os
@@ -76,12 +76,12 @@ def chunk_gated_delta_rule(q, k, v, g, beta, scale=None, initial_state=None, out
                            state_v_first=False, cu_seqlens=None, use_gate_in_kernel=False, A_log=None, dt_bias=None,
                            **kw):
     """Come fla.ops.gated_delta_rule.chunk_gated_delta_rule; q, k [B,T,H,K], v [B,T,H,V], g, beta [B,T,H]."""
-    unsupported = (cu_seqlens is not None or kw.get("cp_context") is not None or kw.get("head_first", False)
+    unsupported = (kw.get("cp_context") is not None or kw.get("head_first", False)
                    or not q.is_cuda or q.shape[-1] > 64)
     if unsupported:
         orig = _original()
         if orig is None:
-            raise NotImplementedError("FlashGDN: cu_seqlens / context parallel / head_first / K > 64 / CPU "
+            raise NotImplementedError("FlashGDN: context parallel / head_first / K > 64 / CPU "
                                       "non supportati, e fla non è installato per ripiegare")
         return orig(q, k, v, g, beta, scale=scale, initial_state=initial_state, output_final_state=output_final_state,
                     use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel, use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
@@ -92,7 +92,8 @@ def chunk_gated_delta_rule(q, k, v, g, beta, scale=None, initial_state=None, out
                                   bool(use_beta_sigmoid_in_kernel), bool(allow_neg_eigval),
                                   bool(use_qk_l2norm_in_kernel))
     s0 = initial_state.transpose(-1, -2) if (initial_state is not None and state_v_first) else initial_state
-    o, s = gdn_chunk(q, k, v, beta, g, scale=scale, initial_state=s0, output_final_state=output_final_state)
+    o, s = gdn_chunk(q, k, v, beta, g, scale=scale, initial_state=s0, output_final_state=output_final_state,
+                     cu_seqlens=cu_seqlens)
     if s is not None and state_v_first:
         s = s.transpose(-1, -2).contiguous()
     return o.to(dt), s

@@ -105,8 +105,13 @@ __global__ void __launch_bounds__(FGDN_SPT) statepass_kernel(
     const TM* __restrict__ A, const TM* __restrict__ Bm, const float* __restrict__ last,
     const TM* __restrict__ X, const TM* __restrict__ E, const float* __restrict__ init,
     TM* __restrict__ Y, TM* __restrict__ SS, float* __restrict__ fin,
-    int N, int K, int V)
+    int N, int K, int V, const int* __restrict__ sid)
 {
+    // sid (opzionale, sequenze impacchettate): sid[n] = indice della sequenza del blocco di token n.
+    // Ogni sequenza inizia su un confine di blocco; init/fin sono [n_seq·BH, K, V] (sequenza s, testa bh → s·BH + bh).
+    // Al cambio di sequenza si salva lo stato (fin) e si riparte da init di quella nuova; nel backward è lo stesso
+    // con i gradienti (init = dS_fin, fin = dS0) e le sequenze percorse al contrario.
+    const size_t BHn = gridDim.y;
     // griglia (colonne, BH): i blocchi della STESSA testa sono vicini nell'ordine di lancio, quindi girano
     // insieme e w/kd di quel blocco di token arrivano dalla cache L2 invece che dalla DRAM 8 volte
     const int bh = blockIdx.y, j0 = blockIdx.x * FGDN_CB, t = threadIdx.x;
@@ -132,7 +137,8 @@ __global__ void __launch_bounds__(FGDN_SPT) statepass_kernel(
 
     for (int idx = t; idx < FGDN_C * FGDN_CB; idx += FGDN_SPT) {
         const int i = idx / FGDN_CB, c2 = j0 + idx % FGDN_CB;
-        Ss[idx] = (init != nullptr && i < K && c2 < V) ? init[((size_t)bh * K + i) * V + c2] : 0.0f;
+        const size_t s0i = sid != nullptr ? sid[BWD ? N - 1 : 0] : 0;
+        Ss[idx] = (init != nullptr && i < K && c2 < V) ? init[((s0i * BHn + bh) * K + i) * V + c2] : 0.0f;
     }
     float xr[8];
     {
@@ -148,6 +154,19 @@ __global__ void __launch_bounds__(FGDN_SPT) statepass_kernel(
         const size_t blk = (size_t)bh * N + n;
         flashgdn_cp_wait();
         __syncthreads();                                     // As e Xs del blocco n pronti, Ss aggiornato
+        if (sid != nullptr && step > 0) {                    // cambio di sequenza
+            const int sp = sid[BWD ? n + 1 : n - 1], sc = sid[n];
+            if (sp != sc) {
+                for (int idx = t; idx < FGDN_C * FGDN_CB; idx += FGDN_SPT) {
+                    const int i = idx / FGDN_CB, c2 = j0 + idx % FGDN_CB;
+                    if (i < K && c2 < V) {
+                        if (fin != nullptr) fin[(((size_t)sp * BHn + bh) * K + i) * V + c2] = Ss[idx];
+                        Ss[idx] = init != nullptr ? init[(((size_t)sc * BHn + bh) * K + i) * V + c2] : 0.0f;
+                    }
+                }
+                __syncthreads();
+            }
+        }
 
         flashgdn_load_mat(Bs, Bm + blk * FGDN_C * K, K, t);      // arriva mentre si fa la fase 1
         float e[8];
@@ -225,7 +244,8 @@ __global__ void __launch_bounds__(FGDN_SPT) statepass_kernel(
     if (fin != nullptr) {
         for (int idx = t; idx < FGDN_C * FGDN_CB; idx += FGDN_SPT) {
             const int i = idx / FGDN_CB, c2 = j0 + idx % FGDN_CB;
-            if (i < K && c2 < V) fin[((size_t)bh * K + i) * V + c2] = Ss[idx];
+            const size_t sl = sid != nullptr ? sid[BWD ? 0 : N - 1] : 0;
+            if (i < K && c2 < V) fin[((sl * BHn + bh) * K + i) * V + c2] = Ss[idx];
         }
     }
 }
@@ -235,19 +255,20 @@ inline bool statepass_ok(int K, int V) { return K <= 64 && V >= 1; }
 
 template <class TM>
 inline bool statepass_fwd_launch(const TM* u, const TM* w, const TM* kd, const float* last, const float* s0,
-                                 TM* vnew, TM* sst, float* s_fin, int BH, int N, int K, int V, cudaStream_t st) {
+                                 TM* vnew, TM* sst, float* s_fin, int BH, int N, int K, int V, cudaStream_t st,
+                                 const int* sid = nullptr) {
     if (!statepass_ok(K, V)) return false;
     const dim3 grid((V + FGDN_CB - 1) / FGDN_CB, BH);
-    statepass_kernel<false, TM><<<grid, FGDN_SPT, 0, st>>>(w, kd, last, u, nullptr, s0, vnew, sst, s_fin, N, K, V);
+    statepass_kernel<false, TM><<<grid, FGDN_SPT, 0, st>>>(w, kd, last, u, nullptr, s0, vnew, sst, s_fin, N, K, V, sid);
     return true;
 }
 
 template <class TM>
 inline bool statepass_bwd_launch(const TM* w, const TM* kd, const float* last, const TM* dvext,
                                  const TM* dsst, const float* ds_fin, TM* dvt, TM* dsnext, float* ds0,
-                                 int BH, int N, int K, int V, cudaStream_t st) {
+                                 int BH, int N, int K, int V, cudaStream_t st, const int* sid = nullptr) {
     if (!statepass_ok(K, V)) return false;
     const dim3 grid((V + FGDN_CB - 1) / FGDN_CB, BH);
-    statepass_kernel<true, TM><<<grid, FGDN_SPT, 0, st>>>(kd, w, last, dvext, dsst, ds_fin, dvt, dsnext, ds0, N, K, V);
+    statepass_kernel<true, TM><<<grid, FGDN_SPT, 0, st>>>(kd, w, last, dvext, dsst, ds_fin, dvt, dsnext, ds0, N, K, V, sid);
     return true;
 }

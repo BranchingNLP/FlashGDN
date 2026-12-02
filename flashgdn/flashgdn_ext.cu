@@ -160,11 +160,22 @@ static void fz_dispatch(at::ScalarType t, F f) {
 template <class T> static const T* CP(const torch::Tensor& x) { return reinterpret_cast<const T*>(x.data_ptr()); }
 template <class T> static T* MP(torch::Tensor& x) { return reinterpret_cast<T*>(x.data_ptr()); }
 
+// sequenze impacchettate: sid int32 [N] crescente da 0 a nseq−1, solo con B = 1
+static const int* sid_check(const c10::optional<torch::Tensor>& sid, int B, int N, int64_t nseq) {
+    TORCH_CHECK(nseq >= 1, "nseq >= 1");
+    if (!sid.has_value() || !sid->defined()) { TORCH_CHECK(nseq == 1, "nseq > 1 richiede sid"); return nullptr; }
+    TORCH_CHECK(sid->is_cuda() && sid->is_contiguous() && sid->scalar_type() == torch::kInt32 && sid->numel() == N,
+                "sid: tensore CUDA int32 contiguo con un valore per blocco di token");
+    TORCH_CHECK(B == 1, "sequenze impacchettate: B deve essere 1");
+    return sid->data_ptr<int>();
+}
+
 template <int TC, class TI>
 static void fused_fwd_impl(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v, torch::Tensor& beta, torch::Tensor& g,
                            const float* s0p, torch::Tensor& Tm, torch::Tensor& gcs, torch::Tensor& u, torch::Tensor& w,
                            torch::Tensor& kd, torch::Tensor& last, torch::Tensor& attn, torch::Tensor& sst,
-                           torch::Tensor& vnew, torch::Tensor& sfin, torch::Tensor& o, int T, int H, int N, int V, float scale) {
+                           torch::Tensor& vnew, torch::Tensor& sfin, torch::Tensor& o, int T, int H, int N, int V, float scale,
+                           const int* sid) {
     using TM = flashgdn_fz::TMt<TC>;
     using namespace flashgdn_fz;
     auto st = at::cuda::getCurrentCUDAStream();
@@ -179,10 +190,10 @@ static void fused_fwd_impl(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     if constexpr (TC != 0)      // intermedi bf16: passaggio di stato sui tensor core
         statepass_tc_fwd_launch(CP<TM>(u), CP<TM>(w), CP<TM>(kd), CP<float>(last), s0p, MP<TM>(vnew), MP<TM>(sst),
-                                MP<float>(sfin), BH, N, V, st);
+                                MP<float>(sfin), BH, N, V, st, sid);
     else
         statepass_fwd_launch<TM>(CP<TM>(u), CP<TM>(w), CP<TM>(kd), CP<float>(last), s0p, MP<TM>(vnew), MP<TM>(sst),
-                                 MP<float>(sfin), BH, N, 64, V, st);
+                                 MP<float>(sfin), BH, N, 64, V, st, sid);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     if constexpr (TC == 2)
         fz_go(out_fwd2<TI>, SM_F2b, grid, st, CP<TI>(q), CP<TI>(k), CP<float>(gcs), CP<TM>(sst), CP<TM>(vnew), MP<TI>(o),
@@ -194,10 +205,13 @@ static void fused_fwd_impl(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
 }
 
 // ritorna {o, s_fin, T, γ, attn, Sst, v_new, w, kd, last}  (tutto tranne o e s_fin serve al backward)
+// sid (opzionale): int32 [N], sequenza di ogni blocco di token (sequenze impacchettate, B = 1); allora s0 e s_fin
+// sono [n_seq, H, 64, V]. Senza sid: [B, H, 64, V].
 // mode: 0 = fp32 (intermedi float32, niente tensor core), 1 = tensor core TF32, 2 = tensor core bf16 (come fla).
 // Con mode 1 e 2 gli intermedi sono bf16.
 std::vector<torch::Tensor> fused_forward(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor beta,
-                                         torch::Tensor g, c10::optional<torch::Tensor> s0, double scale, int64_t mode) {
+                                         torch::Tensor g, c10::optional<torch::Tensor> s0, double scale, int64_t mode,
+                                         c10::optional<torch::Tensor> sid, int64_t nseq) {
     CHECK_TI(q); CHECK_TI(k); CHECK_TI(v); CHECK_IN(beta); CHECK_IN(g);
     TORCH_CHECK(k.scalar_type() == q.scalar_type() && v.scalar_type() == q.scalar_type(), "q, k, v dello stesso tipo");
     const int B = q.size(0), T = q.size(1), H = q.size(2), K = q.size(3), V = v.size(3);
@@ -208,19 +222,23 @@ std::vector<torch::Tensor> fused_forward(torch::Tensor q, torch::Tensor k, torch
     auto Tm = torch::empty({BH, N, 64, 64}, om), gcs = torch::empty({BH, N, 64}, of);
     auto u = torch::empty({BH, N, 64, V}, om), w = torch::empty({BH, N, 64, 64}, om), kd = torch::empty_like(w);
     auto last = torch::empty({BH, N}, of), attn = torch::empty({BH, N, 64, 64}, om);
-    auto sst = torch::empty({BH, N, 64, V}, om), vnew = torch::empty_like(u), sfin = torch::empty({BH, 64, V}, of);
+    const int* sidp = sid_check(sid, B, N, nseq);
+    auto sst = torch::empty({BH, N, 64, V}, om), vnew = torch::empty_like(u), sfin = torch::empty({nseq * BH, 64, V}, of);
     auto o = torch::empty({B, T, H, V}, q.options());
     const float* s0p = nullptr;
-    if (s0.has_value() && s0->defined()) { CHECK_IN(*s0); s0p = s0->data_ptr<float>(); }
+    if (s0.has_value() && s0->defined()) {
+        CHECK_IN(*s0); TORCH_CHECK(s0->numel() == nseq * BH * 64 * V, "s0: [n_seq·B, H, 64, V]");
+        s0p = s0->data_ptr<float>();
+    }
     fz_dispatch(q.scalar_type(), [&](auto tag) {
         using TI = decltype(tag);
-#define FWD_ARGS q, k, v, beta, g, s0p, Tm, gcs, u, w, kd, last, attn, sst, vnew, sfin, o, T, H, N, V, (float)scale
+#define FWD_ARGS q, k, v, beta, g, s0p, Tm, gcs, u, w, kd, last, attn, sst, vnew, sfin, o, T, H, N, V, (float)scale, sidp
         if (mode == 2) fused_fwd_impl<2, TI>(FWD_ARGS);
         else if (mode == 1) fused_fwd_impl<1, TI>(FWD_ARGS);
         else fused_fwd_impl<0, TI>(FWD_ARGS);
 #undef FWD_ARGS
     });
-    return {o, sfin.view({B, H, 64, V}), Tm, gcs, attn, sst, vnew, w, kd, last};
+    return {o, sfin.view({nseq * B, H, 64, V}), Tm, gcs, attn, sst, vnew, w, kd, last};
 }
 
 template <int TC, class TI>
@@ -231,7 +249,7 @@ static void fused_bwd_impl(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
                            torch::Tensor& dgcp, torch::Tensor& dvt, torch::Tensor& dsnext, torch::Tensor& ds0,
                            torch::Tensor& dw, torch::Tensor& dkd, torch::Tensor& dlast, torch::Tensor& dv, torch::Tensor& dT,
                            torch::Tensor& dbv, torch::Tensor& dk, torch::Tensor& dbeta, torch::Tensor& dg,
-                           int T, int H, int N, int V, float scale) {
+                           int T, int H, int N, int V, float scale, const int* sid) {
     using TM = flashgdn_fz::TMt<TC>;
     using namespace flashgdn_fz;
     auto st = at::cuda::getCurrentCUDAStream();
@@ -251,10 +269,10 @@ static void fused_bwd_impl(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     if constexpr (TC != 0)
         statepass_tc_bwd_launch(CP<TM>(w), CP<TM>(kd), CP<float>(last), CP<TM>(dvext), CP<TM>(dsst), dsfp, MP<TM>(dvt),
-                                MP<TM>(dsnext), MP<float>(ds0), BH, N, V, st);
+                                MP<TM>(dsnext), MP<float>(ds0), BH, N, V, st, sid);
     else
         statepass_bwd_launch<TM>(CP<TM>(w), CP<TM>(kd), CP<float>(last), CP<TM>(dvext), CP<TM>(dsst), dsfp, MP<TM>(dvt),
-                                 MP<TM>(dsnext), MP<float>(ds0), BH, N, 64, V, st);
+                                 MP<TM>(dsnext), MP<float>(ds0), BH, N, 64, V, st, sid);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     if constexpr (TC == 2) {                       // B2 fuso: un kernel al posto dei tre prep_bwd
         fz_go(prep_bwd3<TI>, SM_B2ALL, grid, st, CP<TI>(k), CP<TI>(v), CP<float>(beta), CP<float>(gcs), CP<TM>(Tm),
@@ -292,7 +310,8 @@ static void fused_bwd_impl(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
 std::vector<torch::Tensor> fused_backward(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor beta,
                                           torch::Tensor Tm, torch::Tensor gcs, torch::Tensor attn, torch::Tensor sst,
                                           torch::Tensor vnew, torch::Tensor w, torch::Tensor kd, torch::Tensor last,
-                                          torch::Tensor dO, c10::optional<torch::Tensor> ds_fin, double scale, int64_t mode) {
+                                          torch::Tensor dO, c10::optional<torch::Tensor> ds_fin, double scale, int64_t mode,
+                                          c10::optional<torch::Tensor> sid, int64_t nseq) {
     CHECK_TI(q); CHECK_TI(k); CHECK_TI(v); CHECK_IN(beta); CHECK_TI(dO);
     TORCH_CHECK(dO.scalar_type() == q.scalar_type(), "dO dello stesso tipo di q");
     TORCH_CHECK(mode >= 0 && mode <= 2, "mode: 0 fp32, 1 tf32, 2 bf16");
@@ -302,22 +321,26 @@ std::vector<torch::Tensor> fused_backward(torch::Tensor q, torch::Tensor k, torc
     auto of = beta.options(), om = Tm.options();
     auto dvext = torch::empty({BH, N, 64, V}, om), dsst = torch::empty_like(dvext);
     auto dq = torch::empty_like(q), dkp = torch::empty({BH, N, 64, 64}, om), dgcp = torch::empty({BH, N, 64}, of);
-    auto dvt = torch::empty_like(dvext), dsnext = torch::empty_like(dvext), ds0 = torch::empty({BH, 64, V}, of);
+    const int* sidp = sid_check(sid, B, N, nseq);
+    auto dvt = torch::empty_like(dvext), dsnext = torch::empty_like(dvext), ds0 = torch::empty({nseq * BH, 64, V}, of);
     auto dw = torch::empty({BH, N, 64, 64}, om), dkd = torch::empty_like(dw), dlast = torch::empty({BH, N}, of);
     auto dv = torch::empty_like(v), dT = torch::empty_like(dw), dbv = torch::empty({BH, N, 64}, of);
     auto dk = torch::empty_like(k), dbeta = torch::empty_like(beta), dg = torch::empty_like(beta);
     const float* dsfp = nullptr;
-    if (ds_fin.has_value() && ds_fin->defined()) { CHECK_IN(*ds_fin); dsfp = ds_fin->data_ptr<float>(); }
+    if (ds_fin.has_value() && ds_fin->defined()) {
+        CHECK_IN(*ds_fin); TORCH_CHECK(ds_fin->numel() == nseq * BH * 64 * V, "ds_fin: [n_seq·B, H, 64, V]");
+        dsfp = ds_fin->data_ptr<float>();
+    }
     fz_dispatch(q.scalar_type(), [&](auto tag) {
         using TI = decltype(tag);
 #define BWD_ARGS q, k, v, beta, Tm, gcs, attn, sst, vnew, w, kd, last, dO, dsfp, dvext, dsst, dq, dkp, \
-                 dgcp, dvt, dsnext, ds0, dw, dkd, dlast, dv, dT, dbv, dk, dbeta, dg, T, H, N, V, (float)scale
+                 dgcp, dvt, dsnext, ds0, dw, dkd, dlast, dv, dT, dbv, dk, dbeta, dg, T, H, N, V, (float)scale, sidp
         if (mode == 2) fused_bwd_impl<2, TI>(BWD_ARGS);
         else if (mode == 1) fused_bwd_impl<1, TI>(BWD_ARGS);
         else fused_bwd_impl<0, TI>(BWD_ARGS);
 #undef BWD_ARGS
     });
-    return {dq, dk, dv, dbeta, dg, ds0.view({B, H, 64, V})};
+    return {dq, dk, dv, dbeta, dg, ds0.view({nseq * B, H, 64, V})};
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
