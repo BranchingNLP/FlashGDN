@@ -236,9 +236,14 @@ class GatedDeltaNet(nn.Module):
         if getattr(m, "num_v_heads", m.num_heads) != m.num_heads:
             raise NotImplementedError("FlashGDN: num_v_heads ≠ num_heads (GVA) non supportato")
         p = next(m.parameters())
-        new = cls(hidden_size=m.hidden_size, num_heads=m.num_heads, head_dim=m.head_k_dim,
-                  expand_v=m.head_v_dim / m.head_k_dim, use_gate=m.use_gate, use_short_conv=m.use_short_conv,
-                  conv_size=getattr(m, "conv_size", 4), conv_bias=getattr(m, "conv_bias", False),
+        H = getattr(m, "num_heads", m.a_proj.out_features)           # dimensioni lette dai pesi se mancano
+        Kd = getattr(m, "head_k_dim", m.q_proj.out_features // H)
+        Vd = getattr(m, "head_v_dim", m.v_proj.out_features // H)
+        conv = getattr(m, "q_conv1d", None)
+        new = cls(hidden_size=m.q_proj.in_features, num_heads=H, head_dim=Kd, expand_v=Vd / Kd,
+                  use_gate=hasattr(m, "g_proj"), use_short_conv=conv is not None,
+                  conv_size=conv.weight.shape[-1] if conv is not None else 4,
+                  conv_bias=conv is not None and conv.bias is not None,
                   allow_neg_eigval=getattr(m, "allow_neg_eigval", False),
                   norm_eps=getattr(m.o_norm, "eps", 1e-5), layer_idx=getattr(m, "layer_idx", None))
         new.load_state_dict(m.state_dict(), strict=True)
